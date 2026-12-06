@@ -1,4 +1,5 @@
 
+
 const express = require("express");
 const cors = require("cors");
 
@@ -17,14 +18,9 @@ app.get("/", (req, res) => {
 app.get("/health", (req, res) => {
   res.json({ status: "healthy" });
 });
+
 app.get("/api/candles", async (req, res) => {
   try {
-const PORT = process.env.PORT || 3000;
-
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
-});
-
     const apiKey = process.env.TWELVE_DATA_API_KEY;
 
     if (!apiKey) {
@@ -45,7 +41,11 @@ app.listen(PORT, "0.0.0.0", () => {
     const response = await fetch(url);
     const data = await response.json();
 
-    if (!response.ok || data.status === "error" || !data.values) {
+    if (
+      !response.ok ||
+      data.status === "error" ||
+      !data.values
+    ) {
       return res.status(502).json({
         error: "Could not retrieve XAUUSD candles",
         details: data.message || "Market data unavailable"
@@ -62,4 +62,10 @@ app.listen(PORT, "0.0.0.0", () => {
       error: "Market data request failed"
     });
   }
+});
+
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server running on port ${PORT}`);
 });
