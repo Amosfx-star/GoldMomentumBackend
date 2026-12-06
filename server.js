@@ -153,6 +153,58 @@ app.get("/api/signal", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 
+app.get("/api/risk", (req, res) => {
+  const balance = Number(req.query.balance);
+  const entry = Number(req.query.entry);
+  const stopLoss = Number(req.query.stopLoss);
+  const contractSize = Number(req.query.contractSize || 100);
+  const riskPercent = 1;
+  const safetyFactor = 0.90;
+
+  if (
+    !Number.isFinite(balance) ||
+    !Number.isFinite(entry) ||
+    !Number.isFinite(stopLoss) ||
+    !Number.isFinite(contractSize) ||
+    balance <= 0 ||
+    entry <= 0 ||
+    stopLoss <= 0 ||
+    contractSize <= 0
+  ) {
+    return res.status(400).json({
+      error: "Provide positive balance, entry, stopLoss and contractSize values."
+    });
+  }
+
+  if (entry === stopLoss) {
+    return res.status(400).json({
+      error: "Entry and stop-loss prices must be different."
+    });
+  }
+
+  const riskBudget = balance * riskPercent / 100;
+  const stopDistance = Math.abs(entry - stopLoss);
+  const riskPerLot = stopDistance * contractSize;
+  const maxLotsBeforeBuffer = riskBudget / riskPerLot;
+  const maxLotsAfterBuffer = maxLotsBeforeBuffer * safetyFactor;
+
+  return res.json({
+    symbol: "XAUUSD",
+    balanceUSD: balance,
+    riskPercent,
+    riskBudgetUSD: Number(riskBudget.toFixed(2)),
+    entry,
+    stopLoss,
+    stopDistance,
+    assumedContractSize: contractSize,
+    estimatedRiskPerStandardLotUSD: Number(riskPerLot.toFixed(2)),
+    maxLotsBeforeBuffer: Number(maxLotsBeforeBuffer.toFixed(4)),
+    maxLotsAfter10PercentBuffer: Number(maxLotsAfterBuffer.toFixed(4)),
+    tradeExecution: false,
+    warning: "Estimate only. Verify broker contract size, lot step, minimum volume, spread, commission and slippage before trading."
+  });
+});
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Server running on port ${PORT}`);
 });
