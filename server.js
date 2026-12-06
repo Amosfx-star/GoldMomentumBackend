@@ -17,14 +17,14 @@ app.get("/", (req, res) => {
 app.get("/health", (req, res) => {
   res.json({ status: "healthy" });
 });
-
+app.get("/api/candles", async (req, res) => {
+  try {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Server running on port ${PORT}`);
 });
-app.get("/api/candles", async (req, res) => {
-  try {
+
     const apiKey = process.env.TWELVE_DATA_API_KEY;
 
     if (!apiKey) {
