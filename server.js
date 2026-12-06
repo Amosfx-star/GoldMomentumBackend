@@ -64,6 +64,93 @@ app.get("/api/candles", async (req, res) => {
   }
 });
 
+app.get("/api/signal", async (req, res) => {
+  try {
+    const apiKey = process.env.TWELVE_DATA_API_KEY;
+
+    if (!apiKey) {
+      return res.status(503).json({
+        error: "Market data API key not configured"
+      });
+    }
+
+    const url = new URL(
+      "https://api.twelvedata.com/time_series"
+    );
+
+    url.searchParams.set("symbol", "XAU/USD");
+    url.searchParams.set("interval", "5min");
+    url.searchParams.set("outputsize", "100");
+    url.searchParams.set("apikey", apiKey);
+
+    const response = await fetch(url);
+    const data = await response.json();
+
+    if (!response.ok || !data.values || data.values.length < 30) {
+      return res.status(502).json({
+        error: "Insufficient candle data",
+        details: data.message || "Data unavailable"
+      });
+    }
+
+    const candles = data.values.slice().reverse();
+    const closes = candles.map(c => Number(c.close));
+
+    if (closes.some(c => !Number.isFinite(c))) {
+      return res.status(502).json({
+        error: "Invalid candle prices"
+      });
+    }
+
+    function ema(values, period) {
+      const k = 2 / (period + 1);
+      let value = values[0];
+
+      for (let i = 1; i < values.length; i++) {
+        value = values[i] * k + value * (1 - k);
+      }
+
+      return value;
+    }
+
+    const fastNow = ema(closes.slice(-9), 9);
+    const slowNow = ema(closes.slice(-21), 21);
+
+    const previousCloses = closes.slice(0, -1);
+    const fastPrevious = ema(previousCloses.slice(-9), 9);
+    const slowPrevious = ema(previousCloses.slice(-21), 21);
+
+    let signal = "WAIT";
+
+    if (fastPrevious <= slowPrevious && fastNow > slowNow) {
+      signal = "BUY";
+    } else if (
+      fastPrevious >= slowPrevious &&
+      fastNow < slowNow
+    ) {
+      signal = "SELL";
+    }
+
+    res.json({
+      symbol: "XAU/USD",
+      timeframe: "M5",
+      strategy: "EMA 9/21 crossover",
+      signal,
+      lastClose: closes[closes.length - 1],
+      fastEMA: Number(fastNow.toFixed(3)),
+      slowEMA: Number(slowNow.toFixed(3)),
+      tradeExecution: false,
+      message: signal === "WAIT"
+        ? "No new EMA crossover detected"
+        : "New crossover detected; verify before trading"
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: "Signal calculation failed"
+    });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
