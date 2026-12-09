@@ -416,3 +416,4 @@ app.post("/api/simulator/close", (req, res) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Gold Momentum Backend running on port ${PORT}`);
 });
+
