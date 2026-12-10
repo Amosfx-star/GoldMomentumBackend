@@ -11,7 +11,7 @@ app.use(express.json({ limit: "10kb" }));
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
-
+const SIMULATOR_API_KEY = process.env.SIMULATOR_API_KEY;
 // =====================================
 // DATABASE CONNECTION
 // =====================================
