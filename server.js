@@ -191,6 +191,30 @@ function riskStatus(state) {
   };
 }
 
+/ / =====================================
+// SIMULATOR API SECURITY
+// =====================================
+
+function requireSimulatorKey(req, res, next) {
+  if (!SIMULATOR_API_KEY) {
+    return res.status(503).json({
+      error: "Simulator security key is not configured",
+      tradeExecution: false
+    });
+  }
+
+  const providedKey = req.get("x-simulator-key");
+
+  if (!providedKey || providedKey !== SIMULATOR_API_KEY) {
+    return res.status(401).json({
+      error: "Unauthorized: valid simulator key required",
+      tradeExecution: false
+    });
+  }
+
+  next();
+}
+
 // =====================================
 // TRADE BLOCKING
 // =====================================
