@@ -12,7 +12,10 @@ const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
 
-// Database connection
+// =====================================
+// DATABASE CONNECTION
+// =====================================
+
 if (!DATABASE_URL) {
   throw new Error("DATABASE_URL is not configured");
 }
@@ -30,6 +33,10 @@ try {
     throw new Error("Missing database connection details");
   }
 
+  if (!dbUrl.pathname || dbUrl.pathname === "/") {
+    throw new Error("Database name is missing");
+  }
+
   console.log("DATABASE DIAGNOSTIC:", {
     protocol: dbUrl.protocol,
     hostname: dbUrl.hostname,
@@ -42,24 +49,27 @@ try {
   throw new Error("Invalid DATABASE_URL configuration");
 }
 
+// IMPORTANT: ONLY ONE DATABASE POOL
 const pool = new Pool({
   host: dbUrl.hostname,
   port: Number(dbUrl.port || 5432),
   user: decodeURIComponent(dbUrl.username),
   password: decodeURIComponent(dbUrl.password),
-  database: decodeURIComponent(dbUrl.pathname.replace(/^\/+/, "")),
-  ssl: { rejectUnauthorized: false },
+  database: decodeURIComponent(
+    dbUrl.pathname.replace(/^\/+/, "")
+  ),
+  ssl: {
+    rejectUnauthorized: false
+  },
   max: 5,
-  connectionTimeoutMillis: 15000
+  connectionTimeoutMillis: 15000,
+  idleTimeoutMillis: 30000
 });
 
-const pool = new Pool({
-  connectionString: DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
-  max: 5
-});
+// =====================================
+// TRADING SAFETY SETTINGS
+// =====================================
 
-// Trading safety settings
 const CONFIG = {
   riskPercent: 1,
   maxDailyLossUSD: 80,
@@ -69,7 +79,10 @@ const CONFIG = {
   tradeExecution: false
 };
 
-// Kenya date
+// =====================================
+// KENYA DATE
+// =====================================
+
 function kenyaDay() {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Africa/Nairobi",
@@ -79,7 +92,10 @@ function kenyaDay() {
   }).format(new Date());
 }
 
-// Create persistent database table
+// =====================================
+// INITIALIZE DATABASE
+// =====================================
+
 async function initDB() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS bot_state (
@@ -93,9 +109,14 @@ async function initDB() {
   `);
 
   await pool.query(`
-    INSERT INTO bot_state
-      (id, day, daily_loss, consecutive_losses,
-       open_trade, next_trade_id)
+    INSERT INTO bot_state (
+      id,
+      day,
+      daily_loss,
+      consecutive_losses,
+      open_trade,
+      next_trade_id
+    )
     VALUES (1, $1, 0, 0, NULL, 1)
     ON CONFLICT (id) DO NOTHING
   `);
@@ -103,7 +124,10 @@ async function initDB() {
   console.log("Supabase database initialized");
 }
 
-// Safe database transaction
+// =====================================
+// DATABASE TRANSACTION
+// =====================================
+
 async function transaction(callback) {
   const client = await pool.connect();
 
@@ -139,10 +163,16 @@ async function transaction(callback) {
     const output = await callback(client, state);
 
     await client.query("COMMIT");
+
     return output;
 
   } catch (error) {
-    await client.query("ROLLBACK");
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      console.error("Rollback failed:", rollbackError.message);
+    }
+
     throw error;
 
   } finally {
@@ -150,7 +180,10 @@ async function transaction(callback) {
   }
 }
 
-// Current risk and safety status
+// =====================================
+// RISK STATUS
+// =====================================
+
 function riskStatus(state) {
   return {
     dateKenya: state.day,
@@ -165,7 +198,10 @@ function riskStatus(state) {
   };
 }
 
-// Check whether another simulated trade is allowed
+// =====================================
+// TRADE BLOCKING
+// =====================================
+
 function blockedReason(state) {
   if (Number(state.daily_loss) >= CONFIG.maxDailyLossUSD) {
     return "Daily realized-loss limit reached";
@@ -184,7 +220,10 @@ function blockedReason(state) {
   return null;
 }
 
-// Home endpoint
+// =====================================
+// HOME
+// =====================================
+
 app.get("/", (req, res) => {
   res.json({
     status: "online",
@@ -193,7 +232,10 @@ app.get("/", (req, res) => {
   });
 });
 
-// Database health check
+// =====================================
+// HEALTH CHECK
+// =====================================
+
 app.get("/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
@@ -215,12 +257,16 @@ app.get("/health", async (req, res) => {
   }
 });
 
-// Fetch XAUUSD M5 candles
+// =====================================
+// FETCH XAUUSD CANDLES
+// =====================================
+
 async function fetchCandles() {
   if (!API_KEY) {
     const error = new Error(
       "Market data API key not configured"
     );
+
     error.status = 503;
     throw error;
   }
@@ -246,15 +292,18 @@ async function fetchCandles() {
     const error = new Error(
       data.message || "Market data unavailable"
     );
+
     error.status = 502;
     throw error;
   }
 
-  // Convert provider newest-first data to chronological order.
   return data.values.slice().reverse();
 }
 
-// Candles endpoint
+// =====================================
+// CANDLES ENDPOINT
+// =====================================
+
 app.get("/api/candles", async (req, res) => {
   try {
     const candles = await fetchCandles();
@@ -266,13 +315,18 @@ app.get("/api/candles", async (req, res) => {
     });
 
   } catch (error) {
+    console.error("Candles error:", error.message);
+
     res.status(error.status || 500).json({
       error: error.message || "Candle request failed"
     });
   }
 });
 
-// Calculate EMA
+// =====================================
+// EMA CALCULATION
+// =====================================
+
 function calculateEma(values, period) {
   const result = Array(values.length).fill(null);
 
@@ -287,6 +341,7 @@ function calculateEma(values, period) {
   }
 
   let ema = sum / period;
+
   result[period - 1] = ema;
 
   const multiplier = 2 / (period + 1);
@@ -302,12 +357,15 @@ function calculateEma(values, period) {
   return result;
 }
 
-// BUY / SELL signal endpoint
+// =====================================
+// BUY / SELL SIGNAL
+// =====================================
+
 app.get("/api/signal", async (req, res) => {
   try {
     const allCandles = await fetchCandles();
 
-    // Exclude newest candle because it may still be forming.
+    // Exclude the newest potentially forming candle.
     const candles = allCandles.slice(0, -1);
 
     const closes = candles.map(c => Number(c.close));
@@ -364,25 +422,39 @@ app.get("/api/signal", async (req, res) => {
     });
 
   } catch (error) {
+    console.error("Signal error:", error.message);
+
     res.status(error.status || 500).json({
       error: error.message || "Signal calculation failed"
     });
   }
 });
 
-// Risk calculator
+// =====================================
+// RISK CALCULATOR
+// =====================================
+
 app.get("/api/risk", (req, res) => {
   const balance = Number(req.query.balance);
   const entry = Number(req.query.entry);
   const stopLoss = Number(req.query.stopLoss);
+
   const contractSize = Number(
     req.query.contractSize || 100
   );
-  const lotStep = Number(req.query.lotStep || 0.01);
+
+  const lotStep = Number(
+    req.query.lotStep || 0.01
+  );
 
   if (
-    ![balance, entry, stopLoss, contractSize, lotStep]
-      .every(Number.isFinite) ||
+    ![
+      balance,
+      entry,
+      stopLoss,
+      contractSize,
+      lotStep
+    ].every(Number.isFinite) ||
     balance <= 0 ||
     entry <= 0 ||
     stopLoss <= 0 ||
@@ -399,7 +471,9 @@ app.get("/api/risk", (req, res) => {
     balance * CONFIG.riskPercent / 100;
 
   const stopDistance = Math.abs(entry - stopLoss);
-  const riskPerLotUSD = stopDistance * contractSize;
+
+  const riskPerLotUSD =
+    stopDistance * contractSize;
 
   const rawLots =
     riskBudgetUSD /
@@ -434,7 +508,10 @@ app.get("/api/risk", (req, res) => {
   });
 });
 
-// Persistent simulator status
+// =====================================
+// SIMULATOR STATUS
+// =====================================
+
 app.get("/api/simulator/status", async (req, res) => {
   try {
     const result = await transaction(
@@ -456,7 +533,10 @@ app.get("/api/simulator/status", async (req, res) => {
   }
 });
 
-// Open simulated trade
+// =====================================
+// OPEN SIMULATED TRADE
+// =====================================
+
 app.post("/api/simulator/open", async (req, res) => {
   try {
     const result = await transaction(
@@ -610,7 +690,10 @@ app.post("/api/simulator/open", async (req, res) => {
   }
 });
 
-// Close simulated trade and record result
+// =====================================
+// CLOSE SIMULATED TRADE
+// =====================================
+
 app.post("/api/simulator/close", async (req, res) => {
   try {
     const result = await transaction(
@@ -632,16 +715,21 @@ app.post("/api/simulator/close", async (req, res) => {
         const plannedRiskUSD =
           Number(state.open_trade.plannedRiskUSD);
 
+        // Loss cannot exceed planned risk.
+        // Profits are allowed to exceed planned risk.
         if (
           !Number.isFinite(profitLossUSD) ||
-          Math.abs(profitLossUSD) >
-            plannedRiskUSD + 0.01
+          (
+            profitLossUSD < 0 &&
+            Math.abs(profitLossUSD) >
+              plannedRiskUSD + 0.01
+          )
         ) {
           return {
             status: 400,
             body: {
               accepted: false,
-              error: "Enter a valid simulated P/L within the planned risk amount.",
+              error: "Invalid simulated P/L. A loss cannot exceed the planned risk.",
               plannedRiskUSD
             }
           };
@@ -656,6 +744,7 @@ app.post("/api/simulator/close", async (req, res) => {
         };
 
         let dailyLoss = Number(state.daily_loss);
+
         let consecutiveLosses =
           state.consecutive_losses;
 
@@ -709,7 +798,10 @@ app.post("/api/simulator/close", async (req, res) => {
   }
 });
 
-// Start server only after database initialization
+// =====================================
+// START SERVER AFTER DATABASE INIT
+// =====================================
+
 initDB()
   .then(() => {
     app.listen(PORT, "0.0.0.0", () => {
@@ -723,7 +815,7 @@ initDB()
   .catch(error => {
     console.error(
       "Database initialization failed:",
-      error
+      error.message
     );
 
     process.exit(1);
