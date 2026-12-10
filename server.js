@@ -17,6 +17,42 @@ if (!DATABASE_URL) {
   throw new Error("DATABASE_URL is not configured");
 }
 
+let dbUrl;
+
+try {
+  dbUrl = new URL(DATABASE_URL);
+
+  if (!["postgres:", "postgresql:"].includes(dbUrl.protocol)) {
+    throw new Error("Invalid database protocol");
+  }
+
+  if (!dbUrl.hostname || !dbUrl.username || !dbUrl.password) {
+    throw new Error("Missing database connection details");
+  }
+
+  console.log("DATABASE DIAGNOSTIC:", {
+    protocol: dbUrl.protocol,
+    hostname: dbUrl.hostname,
+    username: decodeURIComponent(dbUrl.username),
+    database: dbUrl.pathname
+  });
+
+} catch (error) {
+  console.error("DATABASE URL FORMAT ERROR:", error.message);
+  throw new Error("Invalid DATABASE_URL configuration");
+}
+
+const pool = new Pool({
+  host: dbUrl.hostname,
+  port: Number(dbUrl.port || 5432),
+  user: decodeURIComponent(dbUrl.username),
+  password: decodeURIComponent(dbUrl.password),
+  database: decodeURIComponent(dbUrl.pathname.replace(/^\/+/, "")),
+  ssl: { rejectUnauthorized: false },
+  max: 5,
+  connectionTimeoutMillis: 15000
+});
+
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: { rejectUnauthorized: false },
