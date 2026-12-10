@@ -1,14 +1,29 @@
 
 const express = require("express");
 const cors = require("cors");
+const { Pool } = require("pg");
 
 const app = express();
+
 app.use(cors());
 app.use(express.json({ limit: "10kb" }));
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
+const DATABASE_URL = process.env.DATABASE_URL;
 
+// Database connection
+if (!DATABASE_URL) {
+  throw new Error("DATABASE_URL is not configured");
+}
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 5
+});
+
+// Trading safety settings
 const CONFIG = {
   riskPercent: 1,
   maxDailyLossUSD: 80,
@@ -18,15 +33,7 @@ const CONFIG = {
   tradeExecution: false
 };
 
-// Demo-only memory. Resets when the service restarts.
-const state = {
-  day: "",
-  dailyRealizedLossUSD: 0,
-  consecutiveLosses: 0,
-  openTrade: null,
-  nextTradeId: 1
-};
-
+// Kenya date
 function kenyaDay() {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Africa/Nairobi",
@@ -36,54 +43,112 @@ function kenyaDay() {
   }).format(new Date());
 }
 
-function resetDayIfNeeded() {
-  const today = kenyaDay();
-  if (state.day !== today) {
-    state.day = today;
-    state.dailyRealizedLossUSD = 0;
-    state.consecutiveLosses = 0;
+// Create persistent database table
+async function initDB() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS bot_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      day TEXT NOT NULL,
+      daily_loss NUMERIC NOT NULL DEFAULT 0,
+      consecutive_losses INTEGER NOT NULL DEFAULT 0,
+      open_trade JSONB,
+      next_trade_id INTEGER NOT NULL DEFAULT 1
+    )
+  `);
+
+  await pool.query(`
+    INSERT INTO bot_state
+      (id, day, daily_loss, consecutive_losses,
+       open_trade, next_trade_id)
+    VALUES (1, $1, 0, 0, NULL, 1)
+    ON CONFLICT (id) DO NOTHING
+  `);
+
+  console.log("Supabase database initialized");
+}
+
+// Safe database transaction
+async function transaction(callback) {
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const result = await client.query(
+      "SELECT * FROM bot_state WHERE id = 1 FOR UPDATE"
+    );
+
+    const state = result.rows[0];
+
+    if (!state) {
+      throw new Error("Bot state not initialized");
+    }
+
+    const today = kenyaDay();
+
+    if (state.day !== today) {
+      state.day = today;
+      state.daily_loss = 0;
+      state.consecutive_losses = 0;
+
+      await client.query(`
+        UPDATE bot_state
+        SET day = $1,
+            daily_loss = 0,
+            consecutive_losses = 0
+        WHERE id = 1
+      `, [today]);
+    }
+
+    const output = await callback(client, state);
+
+    await client.query("COMMIT");
+    return output;
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+
+  } finally {
+    client.release();
   }
 }
 
-function riskStatus() {
-  resetDayIfNeeded();
+// Current risk and safety status
+function riskStatus(state) {
   return {
     dateKenya: state.day,
-    dailyRealizedLossUSD: Number(
-      state.dailyRealizedLossUSD.toFixed(2)
-    ),
+    dailyRealizedLossUSD: Number(state.daily_loss),
     maxDailyLossUSD: CONFIG.maxDailyLossUSD,
-    consecutiveLosses: state.consecutiveLosses,
+    consecutiveLosses: state.consecutive_losses,
     maxConsecutiveLosses: CONFIG.maxConsecutiveLosses,
-    openTrades: state.openTrade ? 1 : 0,
+    openTrades: state.open_trade ? 1 : 0,
     maxOpenTrades: CONFIG.maxOpenTrades,
     tradeExecution: false,
-    storage: "temporary memory only"
+    storage: "Supabase PostgreSQL"
   };
 }
 
-function blockedReason() {
-  resetDayIfNeeded();
-
-  if (
-    state.dailyRealizedLossUSD >= CONFIG.maxDailyLossUSD
-  ) {
+// Check whether another simulated trade is allowed
+function blockedReason(state) {
+  if (Number(state.daily_loss) >= CONFIG.maxDailyLossUSD) {
     return "Daily realized-loss limit reached";
   }
 
   if (
-    state.consecutiveLosses >= CONFIG.maxConsecutiveLosses
+    state.consecutive_losses >= CONFIG.maxConsecutiveLosses
   ) {
     return "Paused after three consecutive losses";
   }
 
-  if (state.openTrade) {
+  if (state.open_trade) {
     return "A simulated trade is already open";
   }
 
   return null;
 }
 
+// Home endpoint
 app.get("/", (req, res) => {
   res.json({
     status: "online",
@@ -92,13 +157,34 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/health", (req, res) => {
-  res.json({ status: "healthy" });
+// Database health check
+app.get("/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+
+    res.json({
+      status: "healthy",
+      database: "connected",
+      tradeExecution: false
+    });
+
+  } catch (error) {
+    console.error("Health check failed:", error.message);
+
+    res.status(503).json({
+      status: "unhealthy",
+      database: "disconnected",
+      tradeExecution: false
+    });
+  }
 });
 
+// Fetch XAUUSD M5 candles
 async function fetchCandles() {
   if (!API_KEY) {
-    const error = new Error("Market data API key not configured");
+    const error = new Error(
+      "Market data API key not configured"
+    );
     error.status = 503;
     throw error;
   }
@@ -128,9 +214,11 @@ async function fetchCandles() {
     throw error;
   }
 
+  // Convert provider newest-first data to chronological order.
   return data.values.slice().reverse();
 }
 
+// Candles endpoint
 app.get("/api/candles", async (req, res) => {
   try {
     const candles = await fetchCandles();
@@ -140,6 +228,7 @@ app.get("/api/candles", async (req, res) => {
       interval: "5min",
       candles: candles.slice().reverse()
     });
+
   } catch (error) {
     res.status(error.status || 500).json({
       error: error.message || "Candle request failed"
@@ -147,12 +236,16 @@ app.get("/api/candles", async (req, res) => {
   }
 });
 
+// Calculate EMA
 function calculateEma(values, period) {
   const result = Array(values.length).fill(null);
 
-  if (values.length < period) return result;
+  if (values.length < period) {
+    return result;
+  }
 
   let sum = 0;
+
   for (let i = 0; i < period; i++) {
     sum += values[i];
   }
@@ -160,22 +253,27 @@ function calculateEma(values, period) {
   let ema = sum / period;
   result[period - 1] = ema;
 
-  const k = 2 / (period + 1);
+  const multiplier = 2 / (period + 1);
 
   for (let i = period; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
+    ema =
+      values[i] * multiplier +
+      ema * (1 - multiplier);
+
     result[i] = ema;
   }
 
   return result;
 }
 
+// BUY / SELL signal endpoint
 app.get("/api/signal", async (req, res) => {
   try {
     const allCandles = await fetchCandles();
 
-    // Exclude the newest candle because it may still be forming.
+    // Exclude newest candle because it may still be forming.
     const candles = allCandles.slice(0, -1);
+
     const closes = candles.map(c => Number(c.close));
 
     if (
@@ -189,14 +287,22 @@ app.get("/api/signal", async (req, res) => {
 
     const fast = calculateEma(closes, 9);
     const slow = calculateEma(closes, 21);
+
     const i = closes.length - 1;
-    const p = i - 1;
+    const previous = i - 1;
 
     let signal = "WAIT";
 
-    if (fast[p] <= slow[p] && fast[i] > slow[i]) {
+    if (
+      fast[previous] <= slow[previous] &&
+      fast[i] > slow[i]
+    ) {
       signal = "BUY";
-    } else if (fast[p] >= slow[p] && fast[i] < slow[i]) {
+
+    } else if (
+      fast[previous] >= slow[previous] &&
+      fast[i] < slow[i]
+    ) {
       signal = "SELL";
     }
 
@@ -209,13 +315,18 @@ app.get("/api/signal", async (req, res) => {
       lastClose: closes[i],
       fastEMA: Number(fast[i].toFixed(5)),
       slowEMA: Number(slow[i].toFixed(5)),
-      previousFastEMA: Number(fast[p].toFixed(5)),
-      previousSlowEMA: Number(slow[p].toFixed(5)),
+      previousFastEMA: Number(
+        fast[previous].toFixed(5)
+      ),
+      previousSlowEMA: Number(
+        slow[previous].toFixed(5)
+      ),
       tradeExecution: false,
       message: signal === "WAIT"
         ? "No new crossover on the last two completed candles"
         : "Demo signal only; verify before trading"
     });
+
   } catch (error) {
     res.status(error.status || 500).json({
       error: error.message || "Signal calculation failed"
@@ -223,18 +334,24 @@ app.get("/api/signal", async (req, res) => {
   }
 });
 
+// Risk calculator
 app.get("/api/risk", (req, res) => {
   const balance = Number(req.query.balance);
   const entry = Number(req.query.entry);
   const stopLoss = Number(req.query.stopLoss);
-  const contractSize = Number(req.query.contractSize || 100);
+  const contractSize = Number(
+    req.query.contractSize || 100
+  );
   const lotStep = Number(req.query.lotStep || 0.01);
 
   if (
     ![balance, entry, stopLoss, contractSize, lotStep]
       .every(Number.isFinite) ||
-    balance <= 0 || entry <= 0 || stopLoss <= 0 ||
-    contractSize <= 0 || lotStep <= 0 ||
+    balance <= 0 ||
+    entry <= 0 ||
+    stopLoss <= 0 ||
+    contractSize <= 0 ||
+    lotStep <= 0 ||
     entry === stopLoss
   ) {
     return res.status(400).json({
@@ -242,13 +359,20 @@ app.get("/api/risk", (req, res) => {
     });
   }
 
-  const riskBudgetUSD = balance * CONFIG.riskPercent / 100;
+  const riskBudgetUSD =
+    balance * CONFIG.riskPercent / 100;
+
   const stopDistance = Math.abs(entry - stopLoss);
   const riskPerLotUSD = stopDistance * contractSize;
+
   const rawLots =
-    riskBudgetUSD / riskPerLotUSD * CONFIG.safetyFactor;
+    riskBudgetUSD /
+    riskPerLotUSD *
+    CONFIG.safetyFactor;
+
   const roundedLots =
-    Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
+    Math.floor((rawLots + 1e-10) / lotStep) *
+    lotStep;
 
   res.json({
     symbol: "XAUUSD",
@@ -262,158 +386,309 @@ app.get("/api/risk", (req, res) => {
     estimatedRiskPerStandardLotUSD: Number(
       riskPerLotUSD.toFixed(2)
     ),
-    estimatedLotsBeforeRounding: Number(rawLots.toFixed(6)),
+    estimatedLotsBeforeRounding: Number(
+      rawLots.toFixed(6)
+    ),
     lotStep,
-    estimatedLotsRoundedDown: Number(roundedLots.toFixed(2)),
+    estimatedLotsRoundedDown: Number(
+      roundedLots.toFixed(4)
+    ),
     tradeExecution: false,
     warning: "Estimate only. Verify broker specifications and costs."
   });
 });
 
-// Read-only simulator status.
-app.get("/api/simulator/status", (req, res) => {
-  res.json({
-    ...riskStatus(),
-    openTrade: state.openTrade,
-    note: "Simulation only. No broker orders are sent."
+// Persistent simulator status
+app.get("/api/simulator/status", async (req, res) => {
+  try {
+    const result = await transaction(
+      async (client, state) => ({
+        ...riskStatus(state),
+        openTrade: state.open_trade,
+        note: "Simulation only. No broker orders are sent."
+      })
+    );
+
+    res.json(result);
+
+  } catch (error) {
+    console.error("Simulator status error:", error);
+
+    res.status(500).json({
+      error: "Could not read simulator status"
+    });
+  }
+});
+
+// Open simulated trade
+app.post("/api/simulator/open", async (req, res) => {
+  try {
+    const result = await transaction(
+      async (client, state) => {
+        const reason = blockedReason(state);
+
+        if (reason) {
+          return {
+            status: 409,
+            body: {
+              accepted: false,
+              reason,
+              ...riskStatus(state),
+              tradeExecution: false
+            }
+          };
+        }
+
+        const balance = Number(req.body.balance);
+        const entry = Number(req.body.entry);
+        const stopLoss = Number(req.body.stopLoss);
+
+        const contractSize = Number(
+          req.body.contractSize || 100
+        );
+
+        const lotStep = Number(
+          req.body.lotStep || 0.01
+        );
+
+        if (
+          ![
+            balance,
+            entry,
+            stopLoss,
+            contractSize,
+            lotStep
+          ].every(Number.isFinite) ||
+          balance <= 0 ||
+          entry <= 0 ||
+          stopLoss <= 0 ||
+          contractSize <= 0 ||
+          lotStep <= 0 ||
+          entry === stopLoss
+        ) {
+          return {
+            status: 400,
+            body: {
+              accepted: false,
+              error: "Invalid balance, prices, contractSize or lotStep."
+            }
+          };
+        }
+
+        const riskBudget =
+          balance * CONFIG.riskPercent / 100;
+
+        const stopDistance =
+          Math.abs(entry - stopLoss);
+
+        const riskPerLot =
+          stopDistance * contractSize;
+
+        const rawLots =
+          riskBudget /
+          riskPerLot *
+          CONFIG.safetyFactor;
+
+        const lots =
+          Math.floor((rawLots + 1e-10) / lotStep) *
+          lotStep;
+
+        const plannedRisk = lots * riskPerLot;
+
+        const remainingDailyLoss =
+          CONFIG.maxDailyLossUSD -
+          Number(state.daily_loss);
+
+        if (lots < lotStep) {
+          return {
+            status: 400,
+            body: {
+              accepted: false,
+              reason: "Risk budget is too small for the requested lot step."
+            }
+          };
+        }
+
+        if (plannedRisk > remainingDailyLoss) {
+          return {
+            status: 409,
+            body: {
+              accepted: false,
+              reason: "Planned risk exceeds the remaining daily loss allowance.",
+              remainingDailyLossUSD: Number(
+                remainingDailyLoss.toFixed(2)
+              ),
+              plannedRiskUSD: Number(
+                plannedRisk.toFixed(2)
+              )
+            }
+          };
+        }
+
+        const openTrade = {
+          id: state.next_trade_id,
+          balanceUSD: balance,
+          entry,
+          stopLoss,
+          lots: Number(lots.toFixed(4)),
+          plannedRiskUSD: Number(
+            plannedRisk.toFixed(2)
+          ),
+          openedAt: new Date().toISOString(),
+          simulated: true
+        };
+
+        await client.query(`
+          UPDATE bot_state
+          SET open_trade = $1::jsonb,
+              next_trade_id = next_trade_id + 1
+          WHERE id = 1
+        `, [JSON.stringify(openTrade)]);
+
+        state.open_trade = openTrade;
+        state.next_trade_id += 1;
+
+        return {
+          status: 201,
+          body: {
+            accepted: true,
+            message: "Simulated trade opened. No order was sent.",
+            openTrade,
+            ...riskStatus(state)
+          }
+        };
+      }
+    );
+
+    res.status(result.status || 200).json(
+      result.body || result
+    );
+
+  } catch (error) {
+    console.error("Simulator open error:", error);
+
+    res.status(500).json({
+      accepted: false,
+      error: "Could not open simulated trade"
+    });
+  }
+});
+
+// Close simulated trade and record result
+app.post("/api/simulator/close", async (req, res) => {
+  try {
+    const result = await transaction(
+      async (client, state) => {
+        if (!state.open_trade) {
+          return {
+            status: 409,
+            body: {
+              accepted: false,
+              reason: "There is no simulated trade open.",
+              ...riskStatus(state)
+            }
+          };
+        }
+
+        const profitLossUSD =
+          Number(req.body.profitLossUSD);
+
+        const plannedRiskUSD =
+          Number(state.open_trade.plannedRiskUSD);
+
+        if (
+          !Number.isFinite(profitLossUSD) ||
+          Math.abs(profitLossUSD) >
+            plannedRiskUSD + 0.01
+        ) {
+          return {
+            status: 400,
+            body: {
+              accepted: false,
+              error: "Enter a valid simulated P/L within the planned risk amount.",
+              plannedRiskUSD
+            }
+          };
+        }
+
+        const closedTrade = {
+          ...state.open_trade,
+          profitLossUSD: Number(
+            profitLossUSD.toFixed(2)
+          ),
+          closedAt: new Date().toISOString()
+        };
+
+        let dailyLoss = Number(state.daily_loss);
+        let consecutiveLosses =
+          state.consecutive_losses;
+
+        if (profitLossUSD < 0) {
+          dailyLoss += Math.abs(profitLossUSD);
+          consecutiveLosses += 1;
+
+        } else if (profitLossUSD > 0) {
+          consecutiveLosses = 0;
+        }
+
+        await client.query(`
+          UPDATE bot_state
+          SET daily_loss = $1,
+              consecutive_losses = $2,
+              open_trade = NULL
+          WHERE id = 1
+        `, [dailyLoss, consecutiveLosses]);
+
+        state.daily_loss = dailyLoss;
+        state.consecutive_losses = consecutiveLosses;
+        state.open_trade = null;
+
+        return {
+          status: 200,
+          body: {
+            accepted: true,
+            message: "Simulated result recorded. No real trade was placed.",
+            closedTrade,
+            ...riskStatus(state),
+            tradingPaused:
+              dailyLoss >= CONFIG.maxDailyLossUSD ||
+              consecutiveLosses >=
+                CONFIG.maxConsecutiveLosses
+          }
+        };
+      }
+    );
+
+    res.status(result.status || 200).json(
+      result.body || result
+    );
+
+  } catch (error) {
+    console.error("Simulator close error:", error);
+
+    res.status(500).json({
+      accepted: false,
+      error: "Could not close simulated trade"
+    });
+  }
+});
+
+// Start server only after database initialization
+initDB()
+  .then(() => {
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(
+        "Gold Momentum Backend running on port " + PORT
+      );
+
+      console.log("Trade execution: DISABLED");
+    });
+  })
+  .catch(error => {
+    console.error(
+      "Database initialization failed:",
+      error
+    );
+
+    process.exit(1);
   });
-});
-
-// Open a simulated trade.
-// POST JSON: { "balance": 4000, "entry": 3780,
-// "stopLoss": 3760, "contractSize": 100, "lotStep": 0.01 }
-app.post("/api/simulator/open", (req, res) => {
-  const reason = blockedReason();
-
-  if (reason) {
-    return res.status(409).json({
-      accepted: false,
-      reason,
-      ...riskStatus(),
-      tradeExecution: false
-    });
-  }
-
-  const balance = Number(req.body.balance);
-  const entry = Number(req.body.entry);
-  const stopLoss = Number(req.body.stopLoss);
-  const contractSize = Number(req.body.contractSize || 100);
-  const lotStep = Number(req.body.lotStep || 0.01);
-
-  if (
-    ![balance, entry, stopLoss, contractSize, lotStep]
-      .every(Number.isFinite) ||
-    balance <= 0 || entry <= 0 || stopLoss <= 0 ||
-    contractSize <= 0 || lotStep <= 0 ||
-    entry === stopLoss
-  ) {
-    return res.status(400).json({
-      error: "Invalid balance, prices, contractSize or lotStep."
-    });
-  }
-
-  const riskBudget = balance * CONFIG.riskPercent / 100;
-  const stopDistance = Math.abs(entry - stopLoss);
-  const riskPerLot = stopDistance * contractSize;
-  const rawLots =
-    riskBudget / riskPerLot * CONFIG.safetyFactor;
-  const lots =
-    Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
-  const plannedRisk = lots * riskPerLot;
-
-  const remainingDailyLoss =
-    CONFIG.maxDailyLossUSD - state.dailyRealizedLossUSD;
-
-  if (lots < lotStep) {
-    return res.status(400).json({
-      accepted: false,
-      reason: "Risk budget is too small for the requested lot step."
-    });
-  }
-
-  if (plannedRisk > remainingDailyLoss) {
-    return res.status(409).json({
-      accepted: false,
-      reason: "Planned risk exceeds the remaining daily loss allowance.",
-      remainingDailyLossUSD: Number(
-        remainingDailyLoss.toFixed(2)
-      ),
-      plannedRiskUSD: Number(plannedRisk.toFixed(2))
-    });
-  }
-
-  state.openTrade = {
-    id: state.nextTradeId++,
-    balanceUSD: balance,
-    entry,
-    stopLoss,
-    lots: Number(lots.toFixed(4)),
-    plannedRiskUSD: Number(plannedRisk.toFixed(2)),
-    openedAt: new Date().toISOString(),
-    simulated: true
-  };
-
-  res.status(201).json({
-    accepted: true,
-    message: "Simulated trade opened. No order was sent.",
-    openTrade: state.openTrade,
-    ...riskStatus()
-  });
-});
-
-// Close the simulated trade and record its P/L.
-// POST JSON: { "profitLossUSD": -20 }
-app.post("/api/simulator/close", (req, res) => {
-  resetDayIfNeeded();
-
-  if (!state.openTrade) {
-    return res.status(409).json({
-      accepted: false,
-      reason: "There is no simulated trade open.",
-      ...riskStatus()
-    });
-  }
-
-  const profitLossUSD = Number(req.body.profitLossUSD);
-
-  if (
-    !Number.isFinite(profitLossUSD) ||
-    Math.abs(profitLossUSD) > state.openTrade.plannedRiskUSD + 0.01
-  ) {
-    return res.status(400).json({
-      accepted: false,
-      error: "Enter a valid simulated P/L within the planned risk amount.",
-      plannedRiskUSD: state.openTrade.plannedRiskUSD
-    });
-  }
-
-  const closedTrade = {
-    ...state.openTrade,
-    profitLossUSD: Number(profitLossUSD.toFixed(2)),
-    closedAt: new Date().toISOString()
-  };
-
-  if (profitLossUSD < 0) {
-    state.dailyRealizedLossUSD += Math.abs(profitLossUSD);
-    state.consecutiveLosses += 1;
-  } else if (profitLossUSD > 0) {
-    state.consecutiveLosses = 0;
-  }
-
-  state.openTrade = null;
-
-  res.json({
-    accepted: true,
-    message: "Simulated result recorded. No real trade was placed.",
-    closedTrade,
-    ...riskStatus(),
-    tradingPaused:
-      state.dailyRealizedLossUSD >= CONFIG.maxDailyLossUSD ||
-      state.consecutiveLosses >= CONFIG.maxConsecutiveLosses
-  });
-});
-
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Gold Momentum Backend running on port ${PORT}`);
-});
-
