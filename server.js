@@ -12,6 +12,7 @@ const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
 const SIMULATOR_API_KEY = process.env.SIMULATOR_API_KEY;
+
 // =====================================
 // DATABASE CONNECTION
 // =====================================
@@ -48,7 +49,6 @@ try {
   throw new Error("Invalid DATABASE_URL configuration");
 }
 
-// Only one database pool
 const pool = new Pool({
   host: dbUrl.hostname,
   port: Number(dbUrl.port || 5432),
@@ -103,7 +103,6 @@ async function initDB() {
     )
   `);
 
-  // FIX: Supply the value required by SQL placeholder $1.
   await pool.query(`
     INSERT INTO bot_state (
       id,
@@ -191,7 +190,7 @@ function riskStatus(state) {
   };
 }
 
-/ / =====================================
+// =====================================
 // SIMULATOR API SECURITY
 // =====================================
 
@@ -478,244 +477,258 @@ app.get("/api/risk", (req, res) => {
 });
 
 // =====================================
-// SIMULATOR STATUS
+// SIMULATOR STATUS — PROTECTED
 // =====================================
 
-app.get("/api/simulator/status", async (req, res) => {
-  try {
-    const result = await transaction(async (client, state) => ({
-      ...riskStatus(state),
-      openTrade: state.open_trade,
-      note: "Simulation only. No broker orders are sent."
-    }));
+app.get(
+  "/api/simulator/status",
+  requireSimulatorKey,
+  async (req, res) => {
+    try {
+      const result = await transaction(async (client, state) => ({
+        ...riskStatus(state),
+        openTrade: state.open_trade,
+        note: "Simulation only. No broker orders are sent."
+      }));
 
-    res.json(result);
-  } catch (error) {
-    console.error("Simulator status error:", error.message);
+      res.json(result);
+    } catch (error) {
+      console.error("Simulator status error:", error.message);
 
-    res.status(500).json({
-      error: "Could not read simulator status"
-    });
+      res.status(500).json({
+        error: "Could not read simulator status",
+        tradeExecution: false
+      });
+    }
   }
-});
+);
 
 // =====================================
-// OPEN SIMULATED TRADE
+// OPEN SIMULATED TRADE — PROTECTED
 // =====================================
 
-app.post("/api/simulator/open", async (req, res) => {
-  try {
-    const result = await transaction(async (client, state) => {
-      const reason = blockedReason(state);
+app.post(
+  "/api/simulator/open",
+  requireSimulatorKey,
+  async (req, res) => {
+    try {
+      const result = await transaction(async (client, state) => {
+        const reason = blockedReason(state);
 
-      if (reason) {
-        return {
-          status: 409,
-          body: {
-            accepted: false,
-            reason,
-            ...riskStatus(state),
-            tradeExecution: false
-          }
-        };
-      }
-
-      const balance = Number(req.body.balance);
-      const entry = Number(req.body.entry);
-      const stopLoss = Number(req.body.stopLoss);
-      const contractSize = Number(req.body.contractSize || 100);
-      const lotStep = Number(req.body.lotStep || 0.01);
-
-      if (
-        ![balance, entry, stopLoss, contractSize, lotStep]
-          .every(Number.isFinite) ||
-        balance <= 0 ||
-        entry <= 0 ||
-        stopLoss <= 0 ||
-        contractSize <= 0 ||
-        lotStep <= 0 ||
-        entry === stopLoss
-      ) {
-        return {
-          status: 400,
-          body: {
-            accepted: false,
-            error: "Invalid balance, prices, contractSize or lotStep."
-          }
-        };
-      }
-
-      const riskBudget = balance * CONFIG.riskPercent / 100;
-      const stopDistance = Math.abs(entry - stopLoss);
-      const riskPerLot = stopDistance * contractSize;
-
-      const rawLots =
-        riskBudget / riskPerLot * CONFIG.safetyFactor;
-
-      const lots =
-        Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
-
-      const plannedRisk = lots * riskPerLot;
-
-      const remainingDailyLoss =
-        CONFIG.maxDailyLossUSD - Number(state.daily_loss);
-
-      if (lots < lotStep) {
-        return {
-          status: 400,
-          body: {
-            accepted: false,
-            reason: "Risk budget is too small for the requested lot step."
-          }
-        };
-      }
-
-      if (plannedRisk > remainingDailyLoss) {
-        return {
-          status: 409,
-          body: {
-            accepted: false,
-            reason: "Planned risk exceeds the remaining daily loss allowance.",
-            remainingDailyLossUSD: Number(remainingDailyLoss.toFixed(2)),
-            plannedRiskUSD: Number(plannedRisk.toFixed(2))
-          }
-        };
-      }
-
-      const openTrade = {
-        id: state.next_trade_id,
-        balanceUSD: balance,
-        entry,
-        stopLoss,
-        lots: Number(lots.toFixed(4)),
-        plannedRiskUSD: Number(plannedRisk.toFixed(2)),
-        openedAt: new Date().toISOString(),
-        simulated: true
-      };
-
-      await client.query(`
-        UPDATE bot_state
-        SET open_trade = $1::jsonb,
-            next_trade_id = next_trade_id + 1
-        WHERE id = 1
-      `, [JSON.stringify(openTrade)]);
-
-      state.open_trade = openTrade;
-      state.next_trade_id += 1;
-
-      return {
-        status: 201,
-        body: {
-          accepted: true,
-          message: "Simulated trade opened. No order was sent.",
-          openTrade,
-          ...riskStatus(state)
+        if (reason) {
+          return {
+            status: 409,
+            body: {
+              accepted: false,
+              reason,
+              ...riskStatus(state),
+              tradeExecution: false
+            }
+          };
         }
-      };
-    });
 
-    res.status(result.status || 200).json(result.body || result);
-  } catch (error) {
-    console.error("Simulator open error:", error.message);
+        const balance = Number(req.body.balance);
+        const entry = Number(req.body.entry);
+        const stopLoss = Number(req.body.stopLoss);
+        const contractSize = Number(req.body.contractSize || 100);
+        const lotStep = Number(req.body.lotStep || 0.01);
 
-    res.status(500).json({
-      accepted: false,
-      error: "Could not open simulated trade"
-    });
-  }
-});
+        if (
+          ![balance, entry, stopLoss, contractSize, lotStep]
+            .every(Number.isFinite) ||
+          balance <= 0 ||
+          entry <= 0 ||
+          stopLoss <= 0 ||
+          contractSize <= 0 ||
+          lotStep <= 0 ||
+          entry === stopLoss
+        ) {
+          return {
+            status: 400,
+            body: {
+              accepted: false,
+              error: "Invalid balance, prices, contractSize or lotStep."
+            }
+          };
+        }
 
-// =====================================
-// CLOSE SIMULATED TRADE
-// =====================================
+        const riskBudget = balance * CONFIG.riskPercent / 100;
+        const stopDistance = Math.abs(entry - stopLoss);
+        const riskPerLot = stopDistance * contractSize;
 
-app.post("/api/simulator/close", async (req, res) => {
-  try {
-    const result = await transaction(async (client, state) => {
-      if (!state.open_trade) {
+        const rawLots =
+          riskBudget / riskPerLot * CONFIG.safetyFactor;
+
+        const lots =
+          Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
+
+        const plannedRisk = lots * riskPerLot;
+
+        const remainingDailyLoss =
+          CONFIG.maxDailyLossUSD - Number(state.daily_loss);
+
+        if (lots < lotStep) {
+          return {
+            status: 400,
+            body: {
+              accepted: false,
+              reason: "Risk budget is too small for the requested lot step."
+            }
+          };
+        }
+
+        if (plannedRisk > remainingDailyLoss) {
+          return {
+            status: 409,
+            body: {
+              accepted: false,
+              reason: "Planned risk exceeds the remaining daily loss allowance.",
+              remainingDailyLossUSD: Number(remainingDailyLoss.toFixed(2)),
+              plannedRiskUSD: Number(plannedRisk.toFixed(2))
+            }
+          };
+        }
+
+        const openTrade = {
+          id: state.next_trade_id,
+          balanceUSD: balance,
+          entry,
+          stopLoss,
+          lots: Number(lots.toFixed(4)),
+          plannedRiskUSD: Number(plannedRisk.toFixed(2)),
+          openedAt: new Date().toISOString(),
+          simulated: true
+        };
+
+        await client.query(`
+          UPDATE bot_state
+          SET open_trade = $1::jsonb,
+              next_trade_id = next_trade_id + 1
+          WHERE id = 1
+        `, [JSON.stringify(openTrade)]);
+
+        state.open_trade = openTrade;
+        state.next_trade_id += 1;
+
         return {
-          status: 409,
+          status: 201,
           body: {
-            accepted: false,
-            reason: "There is no simulated trade open.",
+            accepted: true,
+            message: "Simulated trade opened. No order was sent.",
+            openTrade,
             ...riskStatus(state)
           }
         };
-      }
+      });
 
-      const profitLossUSD = Number(req.body.profitLossUSD);
-      const plannedRiskUSD = Number(state.open_trade.plannedRiskUSD);
+      res.status(result.status || 200).json(result.body || result);
+    } catch (error) {
+      console.error("Simulator open error:", error.message);
 
-      // Loss cannot exceed planned risk; profits may exceed it.
-      if (
-        !Number.isFinite(profitLossUSD) ||
-        (
-          profitLossUSD < 0 &&
-          Math.abs(profitLossUSD) > plannedRiskUSD + 0.01
-        )
-      ) {
+      res.status(500).json({
+        accepted: false,
+        error: "Could not open simulated trade",
+        tradeExecution: false
+      });
+    }
+  }
+);
+
+// =====================================
+// CLOSE SIMULATED TRADE — PROTECTED
+// =====================================
+
+app.post(
+  "/api/simulator/close",
+  requireSimulatorKey,
+  async (req, res) => {
+    try {
+      const result = await transaction(async (client, state) => {
+        if (!state.open_trade) {
+          return {
+            status: 409,
+            body: {
+              accepted: false,
+              reason: "There is no simulated trade open.",
+              ...riskStatus(state)
+            }
+          };
+        }
+
+        const profitLossUSD = Number(req.body.profitLossUSD);
+        const plannedRiskUSD = Number(state.open_trade.plannedRiskUSD);
+
+        if (
+          !Number.isFinite(profitLossUSD) ||
+          (
+            profitLossUSD < 0 &&
+            Math.abs(profitLossUSD) > plannedRiskUSD + 0.01
+          )
+        ) {
+          return {
+            status: 400,
+            body: {
+              accepted: false,
+              error: "Invalid simulated P/L. A loss cannot exceed the planned risk.",
+              plannedRiskUSD
+            }
+          };
+        }
+
+        const closedTrade = {
+          ...state.open_trade,
+          profitLossUSD: Number(profitLossUSD.toFixed(2)),
+          closedAt: new Date().toISOString()
+        };
+
+        let dailyLoss = Number(state.daily_loss);
+        let consecutiveLosses = state.consecutive_losses;
+
+        if (profitLossUSD < 0) {
+          dailyLoss += Math.abs(profitLossUSD);
+          consecutiveLosses += 1;
+        } else if (profitLossUSD > 0) {
+          consecutiveLosses = 0;
+        }
+
+        await client.query(`
+          UPDATE bot_state
+          SET daily_loss = $1,
+              consecutive_losses = $2,
+              open_trade = NULL
+          WHERE id = 1
+        `, [dailyLoss, consecutiveLosses]);
+
+        state.daily_loss = dailyLoss;
+        state.consecutive_losses = consecutiveLosses;
+        state.open_trade = null;
+
         return {
-          status: 400,
+          status: 200,
           body: {
-            accepted: false,
-            error: "Invalid simulated P/L. A loss cannot exceed the planned risk.",
-            plannedRiskUSD
+            accepted: true,
+            message: "Simulated result recorded. No real trade was placed.",
+            closedTrade,
+            ...riskStatus(state),
+            tradingPaused:
+              dailyLoss >= CONFIG.maxDailyLossUSD ||
+              consecutiveLosses >= CONFIG.maxConsecutiveLosses
           }
         };
-      }
+      });
 
-      const closedTrade = {
-        ...state.open_trade,
-        profitLossUSD: Number(profitLossUSD.toFixed(2)),
-        closedAt: new Date().toISOString()
-      };
+      res.status(result.status || 200).json(result.body || result);
+    } catch (error) {
+      console.error("Simulator close error:", error.message);
 
-      let dailyLoss = Number(state.daily_loss);
-      let consecutiveLosses = state.consecutive_losses;
-
-      if (profitLossUSD < 0) {
-        dailyLoss += Math.abs(profitLossUSD);
-        consecutiveLosses += 1;
-      } else if (profitLossUSD > 0) {
-        consecutiveLosses = 0;
-      }
-
-      await client.query(`
-        UPDATE bot_state
-        SET daily_loss = $1,
-            consecutive_losses = $2,
-            open_trade = NULL
-        WHERE id = 1
-      `, [dailyLoss, consecutiveLosses]);
-
-      state.daily_loss = dailyLoss;
-      state.consecutive_losses = consecutiveLosses;
-      state.open_trade = null;
-
-      return {
-        status: 200,
-        body: {
-          accepted: true,
-          message: "Simulated result recorded. No real trade was placed.",
-          closedTrade,
-          ...riskStatus(state),
-          tradingPaused:
-            dailyLoss >= CONFIG.maxDailyLossUSD ||
-            consecutiveLosses >= CONFIG.maxConsecutiveLosses
-        }
-      };
-    });
-
-    res.status(result.status || 200).json(result.body || result);
-  } catch (error) {
-    console.error("Simulator close error:", error.message);
-
-    res.status(500).json({
-      accepted: false,
-      error: "Could not close simulated trade"
-    });
+      res.status(500).json({
+        accepted: false,
+        error: "Could not close simulated trade",
+        tradeExecution: false
+      });
+    }
   }
-});
+);
 
 // =====================================
 // START SERVER AFTER DATABASE INIT
