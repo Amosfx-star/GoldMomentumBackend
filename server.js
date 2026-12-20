@@ -1,4 +1,6 @@
 
+"use strict";
+
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
@@ -9,93 +11,91 @@ app.use(cors());
 app.use(express.json({ limit: "10kb" }));
 
 const PORT = process.env.PORT || 3000;
-const API_KEY = process.env.TWELVE_DATA_API_KEY;
+const TWELVE_DATA_API_KEY = process.env.TWELVE_DATA_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
 const SIMULATOR_API_KEY = process.env.SIMULATOR_API_KEY;
 
-// =====================================
-// DATABASE CONNECTION
-// =====================================
+// =====================================================
+// SAFETY: REAL BROKER EXECUTION IS DISABLED
+// =====================================================
+const TRADE_EXECUTION = false;
 
-if (!DATABASE_URL) {
-  throw new Error("DATABASE_URL is not configured");
-}
+// Strategy configuration
+const STRATEGY = {
+  symbol: "XAU/USD",
+  entryInterval: "5min",
+  trendInterval: "1h",
+  entryTimeframe: "M5",
+  trendTimeframe: "H1",
+  fastEMA: 9,
+  slowEMA: 21,
+  minConfirmations: 3,
+  riskReward: 2,
+  useEMAFilter: true,
+  structureLookback: 20,
+  patternLookback: 10,
+  sessionTimezone: "Africa/Nairobi",
+  pocBinSize: 0.50,
+  m5History: 500
+};
 
-let dbUrl;
-
-try {
-  dbUrl = new URL(DATABASE_URL);
-
-  if (!["postgres:", "postgresql:"].includes(dbUrl.protocol)) {
-    throw new Error("Invalid database protocol");
-  }
-
-  if (!dbUrl.hostname || !dbUrl.username || !dbUrl.password) {
-    throw new Error("Missing database connection details");
-  }
-
-  if (!dbUrl.pathname || dbUrl.pathname === "/") {
-    throw new Error("Database name is missing");
-  }
-
-  console.log("DATABASE DIAGNOSTIC:", {
-    protocol: dbUrl.protocol,
-    hostname: dbUrl.hostname,
-    username: decodeURIComponent(dbUrl.username),
-    database: dbUrl.pathname
-  });
-} catch (error) {
-  console.error("DATABASE URL FORMAT ERROR:", error.message);
-  throw new Error("Invalid DATABASE_URL configuration");
-}
-
-const pool = new Pool({
-  host: dbUrl.hostname,
-  port: Number(dbUrl.port || 5432),
-  user: decodeURIComponent(dbUrl.username),
-  password: decodeURIComponent(dbUrl.password),
-  database: decodeURIComponent(dbUrl.pathname.replace(/^\/+/, "")),
-  ssl: { rejectUnauthorized: false },
-  max: 5,
-  connectionTimeoutMillis: 15000,
-  idleTimeoutMillis: 30000
-});
-
-// =====================================
-// TRADING SAFETY SETTINGS
-// =====================================
-
-const CONFIG = {
+// Risk configuration
+const RISK = {
   riskPercent: 1,
   maxDailyLossUSD: 80,
   maxConsecutiveLosses: 3,
   maxOpenTrades: 1,
   safetyFactor: 0.90,
-  tradeExecution: false
+  defaultBalanceUSD: 4000,
+  contractSize: 100,
+  lotStep: 0.01,
+  minLot: 0.01
 };
 
-// =====================================
-// KENYA DATE
-// =====================================
+if (!DATABASE_URL) {
+  throw new Error("DATABASE_URL is not configured");
+}
+if (!TWELVE_DATA_API_KEY) {
+  throw new Error("TWELVE_DATA_API_KEY is not configured");
+}
+if (!SIMULATOR_API_KEY) {
+  throw new Error("SIMULATOR_API_KEY is not configured");
+}
 
-function kenyaDay() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Africa/Nairobi",
+// =====================================================
+// SUPABASE POSTGRESQL
+// =====================================================
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 3,
+  connectionTimeoutMillis: 15000,
+  idleTimeoutMillis: 30000
+});
+
+pool.on("error", (err) => {
+  console.error("PostgreSQL idle connection error:", err.message);
+});
+
+function kenyaDate() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: STRATEGY.sessionTimezone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(new Date());
-}
+  }).formatToParts(new Date());
 
-// =====================================
-// INITIALIZE DATABASE
-// =====================================
+  const get = (type) =>
+    parts.find((p) => p.type === type).value;
+
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
 
 async function initDB() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS bot_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
-      day TEXT NOT NULL,
+      day DATE NOT NULL,
       daily_loss NUMERIC NOT NULL DEFAULT 0,
       consecutive_losses INTEGER NOT NULL DEFAULT 0,
       open_trade JSONB,
@@ -104,252 +104,356 @@ async function initDB() {
   `);
 
   await pool.query(`
-    INSERT INTO bot_state (
-      id,
-      day,
-      daily_loss,
-      consecutive_losses,
-      open_trade,
-      next_trade_id
-    )
+    INSERT INTO bot_state
+      (id, day, daily_loss, consecutive_losses,
+       open_trade, next_trade_id)
     VALUES (1, $1, 0, 0, NULL, 1)
     ON CONFLICT (id) DO NOTHING
-  `, [kenyaDay()]);
+  `, [kenyaDate()]);
 
   console.log("Supabase database initialized");
 }
 
-// =====================================
-// DATABASE TRANSACTION
-// =====================================
+async function getState(client = pool) {
+  const result = await client.query(
+    "SELECT * FROM bot_state WHERE id = 1"
+  );
 
-async function transaction(callback) {
+  if (!result.rows.length) {
+    throw new Error("bot_state row is missing");
+  }
+
+  let state = result.rows[0];
+  const today = kenyaDate();
+
+  if (String(state.day).slice(0, 10) !== today) {
+    await client.query(`
+      UPDATE bot_state
+      SET day = $1, daily_loss = 0, consecutive_losses = 0
+      WHERE id = 1
+    `, [today]);
+
+    const refreshed = await client.query(
+      "SELECT * FROM bot_state WHERE id = 1"
+    );
+
+    state = refreshed.rows[0];
+  }
+
+  return state;
+}
+
+async function withLockedState(callback) {
   const client = await pool.connect();
 
   try {
     await client.query("BEGIN");
-
-    const result = await client.query(
-      "SELECT * FROM bot_state WHERE id = 1 FOR UPDATE"
+    await client.query(
+      "SELECT pg_advisory_xact_lock(76432001)"
     );
 
-    const state = result.rows[0];
-
-    if (!state) {
-      throw new Error("Bot state not initialized");
-    }
-
-    const today = kenyaDay();
-
-    if (state.day !== today) {
-      await client.query(`
-        UPDATE bot_state
-        SET day = $1,
-            daily_loss = 0,
-            consecutive_losses = 0
-        WHERE id = 1
-      `, [today]);
-
-      state.day = today;
-      state.daily_loss = 0;
-      state.consecutive_losses = 0;
-    }
-
-    const output = await callback(client, state);
+    const state = await getState(client);
+    const result = await callback(client, state);
 
     await client.query("COMMIT");
-    return output;
-  } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch (rollbackError) {
-      console.error("Rollback failed:", rollbackError.message);
-    }
-
-    throw error;
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
   } finally {
     client.release();
   }
 }
 
-// =====================================
-// RISK STATUS
-// =====================================
-
-function riskStatus(state) {
-  return {
-    dateKenya: state.day,
-    dailyRealizedLossUSD: Number(state.daily_loss),
-    maxDailyLossUSD: CONFIG.maxDailyLossUSD,
-    consecutiveLosses: state.consecutive_losses,
-    maxConsecutiveLosses: CONFIG.maxConsecutiveLosses,
-    openTrades: state.open_trade ? 1 : 0,
-    maxOpenTrades: CONFIG.maxOpenTrades,
-    tradeExecution: false,
-    storage: "Supabase PostgreSQL"
-  };
-}
-
-// =====================================
-// SIMULATOR API SECURITY
-// =====================================
-
+// =====================================================
+// SIMULATOR AUTHENTICATION
+// Header: x-simulator-key
+// =====================================================
 function requireSimulatorKey(req, res, next) {
-  if (!SIMULATOR_API_KEY) {
-    return res.status(503).json({
-      error: "Simulator security key is not configured",
-      tradeExecution: false
-    });
-  }
+  const supplied = req.get("x-simulator-key");
 
-  const providedKey = req.get("x-simulator-key");
-
-  if (!providedKey || providedKey !== SIMULATOR_API_KEY) {
+  if (
+    typeof supplied !== "string" ||
+    supplied.length !== SIMULATOR_API_KEY.length ||
+    supplied !== SIMULATOR_API_KEY
+  ) {
     return res.status(401).json({
       error: "Unauthorized: valid simulator key required",
-      tradeExecution: false
+      tradeExecution: TRADE_EXECUTION
     });
   }
 
   next();
 }
 
-// =====================================
-// TRADE BLOCKING
-// =====================================
-
-function blockedReason(state) {
-  if (Number(state.daily_loss) >= CONFIG.maxDailyLossUSD) {
-    return "Daily realized-loss limit reached";
+// =====================================================
+// TIME HELPERS
+// Twelve Data requests explicitly use UTC.
+// =====================================================
+function candleTimestamp(candle) {
+  if (typeof candle.datetime !== "string") {
+    return NaN;
   }
 
-  if (state.consecutive_losses >= CONFIG.maxConsecutiveLosses) {
-    return "Paused after three consecutive losses";
-  }
+  const value = candle.datetime.trim();
 
-  if (state.open_trade) {
-    return "A simulated trade is already open";
-  }
+  // Preserve an explicit UTC marker or numeric timezone offset.
+  const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
 
-  return null;
+  const normalized = value.includes("T")
+    ? value
+    : value.replace(" ", "T");
+
+  return Date.parse(hasZone ? normalized : normalized + "Z");
 }
 
-// =====================================
-// HOME
-// =====================================
+function getKenyaSessionStart(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: STRATEGY.sessionTimezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(now);
 
-app.get("/", (req, res) => {
-  res.json({
-    status: "online",
-    app: "Gold Momentum Backend",
-    tradeExecution: false
+  const get = (type) =>
+    parts.find((p) => p.type === type).value;
+
+  // Kenya is UTC+3 throughout the year.
+  return Date.UTC(
+    Number(get("year")),
+    Number(get("month")) - 1,
+    Number(get("day"))
+  ) - 3 * 60 * 60 * 1000;
+}
+
+function completedCandles(candles, intervalMinutes) {
+  const now = Date.now();
+
+  return candles.filter((c) => {
+    const timestamp = candleTimestamp(c);
+
+    return Number.isFinite(timestamp) &&
+      timestamp + intervalMinutes * 60000 <= now;
   });
-});
+}
 
-// =====================================
-// HEALTH CHECK
-// =====================================
+// =====================================================
+// TWELVE DATA
+// =====================================================
+async function fetchCandles(interval, outputsize = 100) {
+  const url = new URL(
+    "https://api.twelvedata.com/time_series"
+  );
 
-app.get("/health", async (req, res) => {
-  try {
-    await pool.query("SELECT 1");
+  url.searchParams.set("symbol", STRATEGY.symbol);
+  url.searchParams.set("interval", interval);
+  url.searchParams.set("outputsize", String(outputsize));
+  url.searchParams.set("apikey", TWELVE_DATA_API_KEY);
+  url.searchParams.set("format", "JSON");
+  url.searchParams.set("timezone", "UTC");
+  url.searchParams.set("order", "ASC");
 
-    res.json({
-      status: "healthy",
-      database: "connected",
-      tradeExecution: false
-    });
-  } catch (error) {
-    console.error("Health check failed:", error.message);
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(20000)
+  });
 
-    res.status(503).json({
-      status: "unhealthy",
-      database: "disconnected",
-      tradeExecution: false
-    });
-  }
-});
-
-// =====================================
-// FETCH XAUUSD CANDLES
-// =====================================
-
-async function fetchCandles() {
-  if (!API_KEY) {
-    const error = new Error("Market data API key not configured");
-    error.status = 503;
-    throw error;
+  if (!response.ok) {
+    throw new Error(`Twelve Data HTTP ${response.status}`);
   }
 
-  const url = new URL("https://api.twelvedata.com/time_series");
-
-  url.searchParams.set("symbol", "XAU/USD");
-  url.searchParams.set("interval", "5min");
-  url.searchParams.set("outputsize", "100");
-  url.searchParams.set("apikey", API_KEY);
-
-  const response = await fetch(url);
   const data = await response.json();
 
   if (
-    !response.ok ||
     data.status === "error" ||
-    !Array.isArray(data.values) ||
-    data.values.length < 30
+    data.code ||
+    !Array.isArray(data.values)
   ) {
-    const error = new Error(
-      data.message || "Market data unavailable"
+    throw new Error(
+      `Twelve Data error: ${data.message || "No candle values returned"}`
     );
-    error.status = 502;
-    throw error;
   }
 
-  return data.values.slice().reverse();
+  const candles = data.values.map((c) => {
+    const volumePresent =
+      c.volume !== undefined &&
+      c.volume !== null &&
+      String(c.volume).trim() !== "";
+
+    const volume = volumePresent ? Number(c.volume) : null;
+
+    return {
+      datetime: c.datetime,
+      open: Number(c.open),
+      high: Number(c.high),
+      low: Number(c.low),
+      close: Number(c.close),
+      volume:
+        volumePresent && Number.isFinite(volume) && volume >= 0
+          ? volume
+          : null
+    };
+  }).filter((c) =>
+    typeof c.datetime === "string" &&
+    Number.isFinite(candleTimestamp(c)) &&
+    Number.isFinite(c.open) &&
+    Number.isFinite(c.high) &&
+    Number.isFinite(c.low) &&
+    Number.isFinite(c.close) &&
+    c.high >= c.low
+  );
+
+  candles.sort(
+    (a, b) => candleTimestamp(a) - candleTimestamp(b)
+  );
+
+  if (candles.length < 30) {
+    throw new Error("Not enough candles for indicator calculation");
+  }
+
+  return candles;
 }
 
-// =====================================
-// CANDLES ENDPOINT
-// =====================================
+// =====================================================
+// SESSION POC
+//
+// Estimated candle-volume profile, NOT true tick-level
+// volume-at-price. Entire candle volume is assigned to
+// its HLC3 typical price and a $0.50 price bin.
+// =====================================================
+function calculateSessionPOC(sessionCandles) {
+  const sessionStart = getKenyaSessionStart();
+  const binSize = STRATEGY.pocBinSize;
 
-app.get("/api/candles", async (req, res) => {
-  try {
-    const candles = await fetchCandles();
+  const unavailable = (reason) => ({
+    available: false,
+    method: "estimated_candle_volume_at_price",
+    volumeType: "unverified",
+    sessionTimezone: STRATEGY.sessionTimezone,
+    sessionStartUTC: new Date(sessionStart).toISOString(),
+    priceBinSize: binSize,
+    poc: null,
+    candlesUsed: 0,
+    reason
+  });
 
-    res.json({
-      symbol: "XAU/USD",
-      interval: "5min",
-      candles: candles.slice().reverse()
-    });
-  } catch (error) {
-    console.error("Candles error:", error.message);
+  const candles = sessionCandles.filter((c) => {
+    const time = candleTimestamp(c);
 
-    res.status(error.status || 500).json({
-      error: error.message || "Candle request failed"
-    });
-  }
-});
+    return Number.isFinite(time) &&
+      time >= sessionStart;
+  });
 
-// =====================================
-// EMA CALCULATION
-// =====================================
-
-function calculateEma(values, period) {
-  const result = Array(values.length).fill(null);
-
-  if (values.length < period) {
-    return result;
-  }
-
-  let sum = 0;
-
-  for (let i = 0; i < period; i++) {
-    sum += values[i];
+  if (candles.length < 12) {
+    return unavailable(
+      "Insufficient completed candles in the current session"
+    );
   }
 
-  let ema = sum / period;
-  result[period - 1] = ema;
+  const firstTime = candleTimestamp(candles[0]);
 
+  if (
+    !Number.isFinite(firstTime) ||
+    firstTime > sessionStart + 5 * 60 * 1000
+  ) {
+    return unavailable(
+      "Available history does not reach the start of the Kenya session"
+    );
+  }
+
+  // The newest completed candle is reserved for testing
+  // the reaction to POC; it is not included in the profile.
+  const profileCandles = candles.slice(0, -1);
+
+  if (
+    profileCandles.some((c) =>
+      !Number.isFinite(c.volume) || c.volume <= 0
+    )
+  ) {
+    return unavailable(
+      "Volume is missing, zero or invalid in one or more candles"
+    );
+  }
+
+  const bins = new Map();
+
+  for (const candle of profileCandles) {
+    const typicalPrice =
+      (candle.high + candle.low + candle.close) / 3;
+
+    const bin =
+      Math.round(typicalPrice / binSize) * binSize;
+
+    bins.set(
+      bin,
+      (bins.get(bin) || 0) + candle.volume
+    );
+  }
+
+  if (!bins.size) {
+    return unavailable("No valid price-volume bins were produced");
+  }
+
+  let poc = null;
+  let highestVolume = -Infinity;
+
+  for (const [price, volume] of bins.entries()) {
+    if (volume > highestVolume) {
+      highestVolume = volume;
+      poc = price;
+    }
+  }
+
+  return {
+    available: true,
+    method: "estimated_candle_volume_at_price",
+    volumeType: "provider volume; meaning not independently verified",
+    sessionTimezone: STRATEGY.sessionTimezone,
+    sessionStartUTC: new Date(sessionStart).toISOString(),
+    priceBinSize: binSize,
+    poc: Number(poc.toFixed(2)),
+    estimatedVolumeAtPOC: highestVolume,
+    candlesUsed: profileCandles.length,
+    reason:
+      "Approximation: each candle's volume is assigned to HLC3; not a true traded-volume profile"
+  };
+}
+
+function getPOCConfirmation(sessionCandles, pocResult) {
+  if (!pocResult.available || sessionCandles.length < 2) {
+    return {
+      bullishPOC: false,
+      bearishPOC: false
+    };
+  }
+
+  const last = sessionCandles[sessionCandles.length - 1];
+  const previous = sessionCandles[sessionCandles.length - 2];
+  const poc = pocResult.poc;
+
+  return {
+    bullishPOC:
+      last.close > poc &&
+      (last.low <= poc || previous.close <= poc),
+
+    bearishPOC:
+      last.close < poc &&
+      (last.high >= poc || previous.close >= poc)
+  };
+}
+
+// =====================================================
+// INDICATORS
+// =====================================================
+function emaSeries(values, period) {
+  if (values.length < period) return [];
+
+  const result = [];
   const multiplier = 2 / (period + 1);
+
+  let ema = values.slice(0, period)
+    .reduce((sum, value) => sum + value, 0) / period;
+
+  result[period - 1] = ema;
 
   for (let i = period; i < values.length; i++) {
     ema = values[i] * multiplier + ema * (1 - multiplier);
@@ -359,83 +463,420 @@ function calculateEma(values, period) {
   return result;
 }
 
-// =====================================
-// BUY / SELL SIGNAL
-// =====================================
+function lastValid(series) {
+  for (let i = series.length - 1; i >= 0; i--) {
+    if (Number.isFinite(series[i])) return series[i];
+  }
 
-app.get("/api/signal", async (req, res) => {
-  try {
-    const allCandles = await fetchCandles();
+  return null;
+}
 
-    // Exclude the newest potentially forming candle.
-    const candles = allCandles.slice(0, -1);
-    const closes = candles.map(c => Number(c.close));
+function getEMAs(candles) {
+  const closes = candles.map((c) => c.close);
+  const fast = emaSeries(closes, STRATEGY.fastEMA);
+  const slow = emaSeries(closes, STRATEGY.slowEMA);
+
+  return {
+    fast: lastValid(fast),
+    slow: lastValid(slow),
+    previousFast: lastValid(fast.slice(0, -1)),
+    previousSlow: lastValid(slow.slice(0, -1))
+  };
+}
+
+function findRecentSwings(candles, lookback = 2) {
+  const highs = [];
+  const lows = [];
+
+  for (
+    let i = lookback;
+    i < candles.length - lookback;
+    i++
+  ) {
+    let isHigh = true;
+    let isLow = true;
+
+    for (
+      let j = i - lookback;
+      j <= i + lookback;
+      j++
+    ) {
+      if (j === i) continue;
+
+      if (candles[j].high >= candles[i].high) isHigh = false;
+      if (candles[j].low <= candles[i].low) isLow = false;
+    }
+
+    if (isHigh) {
+      highs.push({ index: i, price: candles[i].high });
+    }
+
+    if (isLow) {
+      lows.push({ index: i, price: candles[i].low });
+    }
+  }
+
+  return { highs, lows };
+}
+
+function detectStructure(candles) {
+  const recent = candles.slice(-STRATEGY.structureLookback);
+  const last = recent[recent.length - 1];
+  const prior = recent.slice(0, -1);
+  const swings = findRecentSwings(prior, 2);
+
+  const lastSwingHigh = swings.highs.at(-1);
+  const lastSwingLow = swings.lows.at(-1);
+
+  const previousHigh = lastSwingHigh?.price;
+  const previousLow = lastSwingLow?.price;
+
+  const bullishBOS =
+    previousHigh != null && last.close > previousHigh;
+
+  const bearishBOS =
+    previousLow != null && last.close < previousLow;
+
+  const trendCloses = prior.slice(-5).map((c) => c.close);
+
+  const wasFalling = trendCloses.length >= 4 &&
+    trendCloses.every(
+      (v, i, a) => i === 0 || v <= a[i - 1]
+    );
+
+  const wasRising = trendCloses.length >= 4 &&
+    trendCloses.every(
+      (v, i, a) => i === 0 || v >= a[i - 1]
+    );
+
+  return {
+    bullishBOS,
+    bearishBOS,
+    bullishCHOCH: wasFalling && bullishBOS,
+    bearishCHOCH: wasRising && bearishBOS,
+    previousHigh: previousHigh ?? null,
+    previousLow: previousLow ?? null
+  };
+}
+
+function detectFVG(candles) {
+  let bullishFVG = false;
+  let bearishFVG = false;
+
+  const start = Math.max(
+    2,
+    candles.length - STRATEGY.patternLookback
+  );
+
+  for (let i = start; i < candles.length; i++) {
+    const first = candles[i - 2];
+    const third = candles[i];
+
+    if (first.high < third.low) bullishFVG = true;
+    if (first.low > third.high) bearishFVG = true;
+  }
+
+  return { bullishFVG, bearishFVG };
+}
+
+function detectOrderBlock(candles, structure) {
+  let bullishOrderBlock = false;
+  let bearishOrderBlock = false;
+  let bullishZone = null;
+  let bearishZone = null;
+
+  const end = candles.length - 1;
+  const start = Math.max(
+    0,
+    end - STRATEGY.patternLookback
+  );
+
+  for (let i = end - 1; i >= start; i--) {
+    const candle = candles[i];
 
     if (
-      closes.length < 22 ||
-      closes.some(c => !Number.isFinite(c))
+      !bullishOrderBlock &&
+      structure.bullishBOS &&
+      candle.close < candle.open
     ) {
-      return res.status(502).json({
-        error: "Insufficient valid completed candles"
-      });
+      bullishOrderBlock = true;
+      bullishZone = {
+        low: candle.low,
+        high: candle.high
+      };
     }
 
-    const fast = calculateEma(closes, 9);
-    const slow = calculateEma(closes, 21);
-
-    const i = closes.length - 1;
-    const previous = i - 1;
-
-    let signal = "WAIT";
-
-    if (fast[previous] <= slow[previous] && fast[i] > slow[i]) {
-      signal = "BUY";
-    } else if (
-      fast[previous] >= slow[previous] &&
-      fast[i] < slow[i]
+    if (
+      !bearishOrderBlock &&
+      structure.bearishBOS &&
+      candle.close > candle.open
     ) {
-      signal = "SELL";
+      bearishOrderBlock = true;
+      bearishZone = {
+        low: candle.low,
+        high: candle.high
+      };
     }
 
-    res.json({
-      symbol: "XAU/USD",
-      timeframe: "M5",
-      strategy: "EMA 9/21 crossover",
-      signal,
-      lastCompletedCandle: candles[i].datetime,
-      lastClose: closes[i],
-      fastEMA: Number(fast[i].toFixed(5)),
-      slowEMA: Number(slow[i].toFixed(5)),
-      previousFastEMA: Number(fast[previous].toFixed(5)),
-      previousSlowEMA: Number(slow[previous].toFixed(5)),
-      tradeExecution: false,
-      message: signal === "WAIT"
-        ? "No new crossover on the last two completed candles"
-        : "Demo signal only; verify before trading"
-    });
-  } catch (error) {
-    console.error("Signal error:", error.message);
-
-    res.status(error.status || 500).json({
-      error: error.message || "Signal calculation failed"
-    });
+    if (bullishOrderBlock && bearishOrderBlock) break;
   }
-});
 
-// =====================================
-// RISK CALCULATOR
-// =====================================
+  return {
+    bullishOrderBlock,
+    bearishOrderBlock,
+    bullishZone,
+    bearishZone
+  };
+}
 
-app.get("/api/risk", (req, res) => {
-  const balance = Number(req.query.balance);
-  const entry = Number(req.query.entry);
-  const stopLoss = Number(req.query.stopLoss);
-  const contractSize = Number(req.query.contractSize || 100);
-  const lotStep = Number(req.query.lotStep || 0.01);
+function detectLiquiditySweep(candles) {
+  const recent = candles.slice(-STRATEGY.patternLookback);
+  const prior = recent.slice(0, -1);
+  const last = recent[recent.length - 1];
+
+  if (!last || prior.length < 3) {
+    return {
+      bullishSweep: false,
+      bearishSweep: false
+    };
+  }
+
+  const priorHigh = Math.max(
+    ...prior.map((c) => c.high)
+  );
+
+  const priorLow = Math.min(
+    ...prior.map((c) => c.low)
+  );
+
+  return {
+    bullishSweep:
+      last.low < priorLow && last.close > priorLow,
+
+    bearishSweep:
+      last.high > priorHigh && last.close < priorHigh
+  };
+}
+
+function buildMarketStructure(candles, pocConfirmation = {}) {
+  const structure = detectStructure(candles);
+  const fvg = detectFVG(candles);
+  const orderBlock = detectOrderBlock(candles, structure);
+  const liquidity = detectLiquiditySweep(candles);
+
+  const bullish = {
+    BOS: structure.bullishBOS,
+    CHOCH: structure.bullishCHOCH,
+    FVG: fvg.bullishFVG,
+    orderBlock: orderBlock.bullishOrderBlock,
+    liquiditySweep: liquidity.bullishSweep,
+    POC: pocConfirmation.bullishPOC === true
+  };
+
+  const bearish = {
+    BOS: structure.bearishBOS,
+    CHOCH: structure.bearishCHOCH,
+    FVG: fvg.bearishFVG,
+    orderBlock: orderBlock.bearishOrderBlock,
+    liquiditySweep: liquidity.bearishSweep,
+    POC: pocConfirmation.bearishPOC === true
+  };
+
+  return {
+    bullish,
+    bearish,
+    bullishCount: Object.values(bullish).filter(Boolean).length,
+    bearishCount: Object.values(bearish).filter(Boolean).length,
+    structure,
+    fvg,
+    orderBlock,
+    liquidity
+  };
+}
+
+// =====================================================
+// SIGNAL ENGINE: M5 + H1 + MINIMUM 3 CONFIRMATIONS
+// =====================================================
+async function calculateSignal() {
+  const [rawM5, rawH1] = await Promise.all([
+    fetchCandles(
+      STRATEGY.entryInterval,
+      STRATEGY.m5History
+    ),
+    fetchCandles(STRATEGY.trendInterval, 100)
+  ]);
+
+  const m5 = completedCandles(rawM5, 5);
+  const h1 = completedCandles(rawH1, 60);
+
+  if (m5.length < 30 || h1.length < 30) {
+    throw new Error(
+      "Not enough completed M5/H1 candles"
+    );
+  }
+
+  const m5EMA = getEMAs(m5);
+  const h1EMA = getEMAs(h1);
 
   if (
-    ![balance, entry, stopLoss, contractSize, lotStep]
-      .every(Number.isFinite) ||
+    !Number.isFinite(m5EMA.fast) ||
+    !Number.isFinite(m5EMA.slow) ||
+    !Number.isFinite(h1EMA.fast) ||
+    !Number.isFinite(h1EMA.slow)
+  ) {
+    throw new Error("EMA calculation failed");
+  }
+
+  const sessionStart = getKenyaSessionStart();
+
+  const sessionCandles = m5.filter((c) => {
+    const timestamp = candleTimestamp(c);
+
+    return Number.isFinite(timestamp) &&
+      timestamp >= sessionStart;
+  });
+
+  const sessionPOC = calculateSessionPOC(sessionCandles);
+
+  const pocConfirmation = getPOCConfirmation(
+    sessionCandles,
+    sessionPOC
+  );
+
+  const market = buildMarketStructure(
+    m5,
+    pocConfirmation
+  );
+
+  const last = m5[m5.length - 1];
+
+  const h1Trend =
+    h1EMA.fast > h1EMA.slow ? "BULLISH" :
+    h1EMA.fast < h1EMA.slow ? "BEARISH" :
+    "NEUTRAL";
+
+  const emaBullish = m5EMA.fast > m5EMA.slow;
+  const emaBearish = m5EMA.fast < m5EMA.slow;
+
+  let signal = "WAIT";
+  let reason = "No qualifying aligned setup";
+
+  const bullishAllowed =
+    market.bullishCount >= STRATEGY.minConfirmations &&
+    h1Trend === "BULLISH" &&
+    (!STRATEGY.useEMAFilter || emaBullish);
+
+  const bearishAllowed =
+    market.bearishCount >= STRATEGY.minConfirmations &&
+    h1Trend === "BEARISH" &&
+    (!STRATEGY.useEMAFilter || emaBearish);
+
+  if (bullishAllowed && !bearishAllowed) {
+    signal = "BUY";
+    reason =
+      "Bullish confirmations, H1 trend and EMA filter aligned";
+  } else if (bearishAllowed && !bullishAllowed) {
+    signal = "SELL";
+    reason =
+      "Bearish confirmations, H1 trend and EMA filter aligned";
+  } else if (
+    market.bullishCount >= STRATEGY.minConfirmations &&
+    market.bearishCount >= STRATEGY.minConfirmations
+  ) {
+    reason = "Conflicting bullish and bearish confirmations";
+  } else if (h1Trend === "NEUTRAL") {
+    reason = "H1 trend is neutral";
+  } else if (
+    (market.bullishCount >= STRATEGY.minConfirmations &&
+      !emaBullish) ||
+    (market.bearishCount >= STRATEGY.minConfirmations &&
+      !emaBearish)
+  ) {
+    reason = "EMA 9/21 filter does not agree";
+  } else {
+    reason = "Fewer than 3 aligned confirmations";
+  }
+
+  return {
+    symbol: STRATEGY.symbol,
+    timeframe: STRATEGY.entryTimeframe,
+    strategy:
+      "Market structure + session POC + H1 trend + EMA 9/21",
+    signal,
+    lastCompletedCandle: last.datetime,
+    lastClose: last.close,
+    fastEMA: m5EMA.fast,
+    slowEMA: m5EMA.slow,
+    previousFastEMA: m5EMA.previousFast,
+    previousSlowEMA: m5EMA.previousSlow,
+    higherTimeframe: STRATEGY.trendTimeframe,
+    higherTimeframeTrend: h1Trend,
+    higherTimeframeFastEMA: h1EMA.fast,
+    higherTimeframeSlowEMA: h1EMA.slow,
+    confirmations: {
+      required: STRATEGY.minConfirmations,
+      availableTypes: 6,
+      bullishCount: market.bullishCount,
+      bearishCount: market.bearishCount,
+      bullish: market.bullish,
+      bearish: market.bearish
+    },
+    sessionPOC,
+    pocConfirmation,
+    structureLevels: {
+      previousSwingHigh: market.structure.previousHigh,
+      previousSwingLow: market.structure.previousLow,
+      bullishFVG: market.fvg.bullishFVG,
+      bearishFVG: market.fvg.bearishFVG,
+      bullishOrderBlock: market.orderBlock.bullishZone,
+      bearishOrderBlock: market.orderBlock.bearishZone,
+      bullishLiquiditySweep: market.liquidity.bullishSweep,
+      bearishLiquiditySweep: market.liquidity.bearishSweep
+    },
+    riskReward: STRATEGY.riskReward,
+    tradeExecution: TRADE_EXECUTION,
+    message: reason,
+    note:
+      "Research signal only. POC is a candle-volume approximation, not a validated trading edge."
+  };
+}
+
+// =====================================================
+// RISK CALCULATOR
+// =====================================================
+function calculateRisk({
+  balance,
+  entry,
+  stopLoss,
+  contractSize = RISK.contractSize,
+  lotStep = RISK.lotStep
+}) {
+  const values = [
+    balance,
+    entry,
+    stopLoss,
+    contractSize,
+    lotStep
+  ];
+
+  if (
+    !values.every((v) =>
+      v !== undefined &&
+      v !== null &&
+      String(v).trim() !== "" &&
+      Number.isFinite(Number(v))
+    )
+  ) {
+    throw new Error("All risk inputs must be valid numbers");
+  }
+
+  balance = Number(balance);
+  entry = Number(entry);
+  stopLoss = Number(stopLoss);
+  contractSize = Number(contractSize);
+  lotStep = Number(lotStep);
+
+  if (
     balance <= 0 ||
     entry <= 0 ||
     stopLoss <= 0 ||
@@ -443,305 +884,405 @@ app.get("/api/risk", (req, res) => {
     lotStep <= 0 ||
     entry === stopLoss
   ) {
-    return res.status(400).json({
-      error: "Provide valid positive inputs; entry and stopLoss must differ."
-    });
+    throw new Error(
+      "Invalid balance, prices, contract size, or lot step"
+    );
   }
 
-  const riskBudgetUSD = balance * CONFIG.riskPercent / 100;
+  const riskBudgetUSD =
+    balance * RISK.riskPercent / 100;
+
   const stopDistance = Math.abs(entry - stopLoss);
-  const riskPerLotUSD = stopDistance * contractSize;
 
   const rawLots =
-    riskBudgetUSD / riskPerLotUSD * CONFIG.safetyFactor;
+    (riskBudgetUSD * RISK.safetyFactor) /
+    (stopDistance * contractSize);
 
-  const roundedLots =
-    Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
+  const lots = Math.floor(
+    (rawLots + 1e-10) / lotStep
+  ) * lotStep;
 
-  res.json({
+  const roundedLots = Number(lots.toFixed(4));
+
+  return {
     symbol: "XAUUSD",
     balanceUSD: balance,
-    riskPercent: CONFIG.riskPercent,
-    riskBudgetUSD: Number(riskBudgetUSD.toFixed(2)),
+    riskPercent: RISK.riskPercent,
+    riskBudgetUSD,
+    safetyFactor: RISK.safetyFactor,
     entry,
     stopLoss,
     stopDistance,
-    assumedContractSize: contractSize,
-    estimatedRiskPerStandardLotUSD: Number(riskPerLotUSD.toFixed(2)),
-    estimatedLotsBeforeRounding: Number(rawLots.toFixed(6)),
-    lotStep,
-    estimatedLotsRoundedDown: Number(roundedLots.toFixed(4)),
-    tradeExecution: false,
-    warning: "Estimate only. Verify broker specifications and costs."
+    contractSize,
+    lots: roundedLots,
+    estimatedRiskUSD:
+      roundedLots * stopDistance * contractSize,
+    riskReward: STRATEGY.riskReward,
+    takeProfit: entry > stopLoss
+      ? entry + stopDistance * STRATEGY.riskReward
+      : entry - stopDistance * STRATEGY.riskReward,
+    tradeExecution: TRADE_EXECUTION,
+    note:
+      "Verify actual contract size, tick value and lot rules with your broker."
+  };
+}
+
+// =====================================================
+// PUBLIC ENDPOINTS
+// =====================================================
+app.get("/", (req, res) => {
+  res.json({
+    status: "online",
+    app: "Gold Momentum Backend",
+    tradeExecution: TRADE_EXECUTION
   });
 });
 
-// =====================================
-// SIMULATOR STATUS — PROTECTED
-// =====================================
+app.get("/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
 
+    res.json({
+      status: "healthy",
+      database: "connected",
+      tradeExecution: TRADE_EXECUTION
+    });
+  } catch (err) {
+    console.error("Health check failed:", err.message);
+
+    res.status(503).json({
+      status: "unhealthy",
+      database: "disconnected",
+      tradeExecution: TRADE_EXECUTION
+    });
+  }
+});
+
+app.get("/api/candles", async (req, res) => {
+  try {
+    const candles = await fetchCandles(
+      STRATEGY.entryInterval,
+      STRATEGY.m5History
+    );
+
+    res.json({
+      symbol: STRATEGY.symbol,
+      interval: STRATEGY.entryTimeframe,
+      volumeNote:
+        "Provider volume is passed through without assuming it is actual traded volume.",
+      candles,
+      tradeExecution: TRADE_EXECUTION
+    });
+  } catch (err) {
+    console.error("Candle endpoint failed:", err.message);
+
+    res.status(502).json({
+      error: "Unable to retrieve candles",
+      details: err.message,
+      tradeExecution: TRADE_EXECUTION
+    });
+  }
+});
+
+app.get("/api/signal", async (req, res) => {
+  try {
+    res.json(await calculateSignal());
+  } catch (err) {
+    console.error("Signal calculation failed:", err.message);
+
+    res.status(502).json({
+      error: "Signal calculation failed",
+      details: err.message,
+      tradeExecution: TRADE_EXECUTION
+    });
+  }
+});
+
+app.get("/api/risk", (req, res) => {
+  try {
+    const result = calculateRisk({
+      balance: req.query.balance,
+      entry: req.query.entry,
+      stopLoss: req.query.stopLoss,
+      contractSize:
+        req.query.contractSize || RISK.contractSize,
+      lotStep: req.query.lotStep || RISK.lotStep
+    });
+
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err.message,
+      tradeExecution: TRADE_EXECUTION
+    });
+  }
+});
+
+// =====================================================
+// SIMULATOR STATUS
+// =====================================================
 app.get(
   "/api/simulator/status",
   requireSimulatorKey,
   async (req, res) => {
     try {
-      const result = await transaction(async (client, state) => ({
-        ...riskStatus(state),
-        openTrade: state.open_trade,
-        note: "Simulation only. No broker orders are sent."
-      }));
+      const state = await getState();
+      const dailyLoss = Number(state.daily_loss);
 
-      res.json(result);
-    } catch (error) {
-      console.error("Simulator status error:", error.message);
+      res.json({
+        dateKenya: kenyaDate(),
+        dailyRealizedLossUSD: dailyLoss,
+        maxDailyLossUSD: RISK.maxDailyLossUSD,
+        consecutiveLosses: state.consecutive_losses,
+        maxConsecutiveLosses: RISK.maxConsecutiveLosses,
+        openTrades: state.open_trade ? 1 : 0,
+        maxOpenTrades: RISK.maxOpenTrades,
+        tradeExecution: TRADE_EXECUTION,
+        storage: "Supabase PostgreSQL",
+        openTrade: state.open_trade,
+        paused:
+          dailyLoss >= RISK.maxDailyLossUSD ||
+          state.consecutive_losses >=
+            RISK.maxConsecutiveLosses,
+        note: "Simulation only. No broker orders are sent."
+      });
+    } catch (err) {
+      console.error("Simulator status failed:", err.message);
 
       res.status(500).json({
-        error: "Could not read simulator status",
-        tradeExecution: false
+        error: "Unable to read simulator status",
+        tradeExecution: TRADE_EXECUTION
       });
     }
   }
 );
 
-// =====================================
-// OPEN SIMULATED TRADE — PROTECTED
-// =====================================
-
+// =====================================================
+// OPEN SIMULATED TRADE
+// POST /api/simulator/open
+// =====================================================
 app.post(
   "/api/simulator/open",
   requireSimulatorKey,
   async (req, res) => {
     try {
-      const result = await transaction(async (client, state) => {
-        const reason = blockedReason(state);
+      const result = await withLockedState(
+        async (client, state) => {
+          const dailyLoss = Number(state.daily_loss);
 
-        if (reason) {
-          return {
-            status: 409,
-            body: {
-              accepted: false,
-              reason,
-              ...riskStatus(state),
-              tradeExecution: false
-            }
-          };
-        }
-
-        const balance = Number(req.body.balance);
-        const entry = Number(req.body.entry);
-        const stopLoss = Number(req.body.stopLoss);
-        const contractSize = Number(req.body.contractSize || 100);
-        const lotStep = Number(req.body.lotStep || 0.01);
-
-        if (
-          ![balance, entry, stopLoss, contractSize, lotStep]
-            .every(Number.isFinite) ||
-          balance <= 0 ||
-          entry <= 0 ||
-          stopLoss <= 0 ||
-          contractSize <= 0 ||
-          lotStep <= 0 ||
-          entry === stopLoss
-        ) {
-          return {
-            status: 400,
-            body: {
-              accepted: false,
-              error: "Invalid balance, prices, contractSize or lotStep."
-            }
-          };
-        }
-
-        const riskBudget = balance * CONFIG.riskPercent / 100;
-        const stopDistance = Math.abs(entry - stopLoss);
-        const riskPerLot = stopDistance * contractSize;
-
-        const rawLots =
-          riskBudget / riskPerLot * CONFIG.safetyFactor;
-
-        const lots =
-          Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
-
-        const plannedRisk = lots * riskPerLot;
-
-        const remainingDailyLoss =
-          CONFIG.maxDailyLossUSD - Number(state.daily_loss);
-
-        if (lots < lotStep) {
-          return {
-            status: 400,
-            body: {
-              accepted: false,
-              reason: "Risk budget is too small for the requested lot step."
-            }
-          };
-        }
-
-        if (plannedRisk > remainingDailyLoss) {
-          return {
-            status: 409,
-            body: {
-              accepted: false,
-              reason: "Planned risk exceeds the remaining daily loss allowance.",
-              remainingDailyLossUSD: Number(remainingDailyLoss.toFixed(2)),
-              plannedRiskUSD: Number(plannedRisk.toFixed(2))
-            }
-          };
-        }
-
-        const openTrade = {
-          id: state.next_trade_id,
-          balanceUSD: balance,
-          entry,
-          stopLoss,
-          lots: Number(lots.toFixed(4)),
-          plannedRiskUSD: Number(plannedRisk.toFixed(2)),
-          openedAt: new Date().toISOString(),
-          simulated: true
-        };
-
-        await client.query(`
-          UPDATE bot_state
-          SET open_trade = $1::jsonb,
-              next_trade_id = next_trade_id + 1
-          WHERE id = 1
-        `, [JSON.stringify(openTrade)]);
-
-        state.open_trade = openTrade;
-        state.next_trade_id += 1;
-
-        return {
-          status: 201,
-          body: {
-            accepted: true,
-            message: "Simulated trade opened. No order was sent.",
-            openTrade,
-            ...riskStatus(state)
+          if (dailyLoss >= RISK.maxDailyLossUSD) {
+            throw Object.assign(
+              new Error(
+                "Maximum daily loss reached; simulator paused"
+              ),
+              { status: 403 }
+            );
           }
-        };
+
+          if (
+            state.consecutive_losses >=
+            RISK.maxConsecutiveLosses
+          ) {
+            throw Object.assign(
+              new Error("Paused after three consecutive losses"),
+              { status: 403 }
+            );
+          }
+
+          if (state.open_trade) {
+            throw Object.assign(
+              new Error("A simulated trade is already open"),
+              { status: 409 }
+            );
+          }
+
+          const risk = calculateRisk(req.body);
+
+          if (risk.lots < RISK.minLot) {
+            throw Object.assign(
+              new Error(
+                "Calculated lot size is below broker minimum"
+              ),
+              { status: 400 }
+            );
+          }
+
+          const tradeId = Number(state.next_trade_id);
+
+          const openTrade = {
+            id: tradeId,
+            symbol: "XAUUSD",
+            direction:
+              Number(req.body.entry) >
+              Number(req.body.stopLoss)
+                ? "BUY"
+                : "SELL",
+            balanceUSD: Number(req.body.balance),
+            entry: Number(req.body.entry),
+            stopLoss: Number(req.body.stopLoss),
+            takeProfit: risk.takeProfit,
+            lots: risk.lots,
+            plannedRiskUSD: risk.estimatedRiskUSD,
+            openedAt: new Date().toISOString(),
+            status: "OPEN",
+            tradeExecution: TRADE_EXECUTION
+          };
+
+          await client.query(`
+            UPDATE bot_state
+            SET open_trade = $1::jsonb,
+                next_trade_id = next_trade_id + 1
+            WHERE id = 1
+          `, [JSON.stringify(openTrade)]);
+
+          return { trade: openTrade, risk };
+        }
+      );
+
+      res.status(201).json({
+        message: "Simulated trade opened",
+        ...result,
+        tradeExecution: TRADE_EXECUTION
       });
-
-      res.status(result.status || 200).json(result.body || result);
-    } catch (error) {
-      console.error("Simulator open error:", error.message);
-
-      res.status(500).json({
-        accepted: false,
-        error: "Could not open simulated trade",
-        tradeExecution: false
+    } catch (err) {
+      res.status(err.status || 400).json({
+        error: err.message,
+        tradeExecution: TRADE_EXECUTION
       });
     }
   }
 );
 
-// =====================================
-// CLOSE SIMULATED TRADE — PROTECTED
-// =====================================
-
+// =====================================================
+// CLOSE SIMULATED TRADE
+// POST /api/simulator/close
+// =====================================================
 app.post(
   "/api/simulator/close",
   requireSimulatorKey,
   async (req, res) => {
     try {
-      const result = await transaction(async (client, state) => {
-        if (!state.open_trade) {
-          return {
-            status: 409,
-            body: {
-              accepted: false,
-              reason: "There is no simulated trade open.",
-              ...riskStatus(state)
-            }
-          };
-        }
+      const profitLossUSD = Number(req.body.profitLossUSD);
 
-        const profitLossUSD = Number(req.body.profitLossUSD);
-        const plannedRiskUSD = Number(state.open_trade.plannedRiskUSD);
+      if (
+        req.body.profitLossUSD === undefined ||
+        req.body.profitLossUSD === null ||
+        String(req.body.profitLossUSD).trim() === "" ||
+        !Number.isFinite(profitLossUSD)
+      ) {
+        return res.status(400).json({
+          error: "profitLossUSD must be a valid number",
+          tradeExecution: TRADE_EXECUTION
+        });
+      }
 
-        if (
-          !Number.isFinite(profitLossUSD) ||
-          (
-            profitLossUSD < 0 &&
-            Math.abs(profitLossUSD) > plannedRiskUSD + 0.01
-          )
-        ) {
-          return {
-            status: 400,
-            body: {
-              accepted: false,
-              error: "Invalid simulated P/L. A loss cannot exceed the planned risk.",
-              plannedRiskUSD
-            }
-          };
-        }
-
-        const closedTrade = {
-          ...state.open_trade,
-          profitLossUSD: Number(profitLossUSD.toFixed(2)),
-          closedAt: new Date().toISOString()
-        };
-
-        let dailyLoss = Number(state.daily_loss);
-        let consecutiveLosses = state.consecutive_losses;
-
-        if (profitLossUSD < 0) {
-          dailyLoss += Math.abs(profitLossUSD);
-          consecutiveLosses += 1;
-        } else if (profitLossUSD > 0) {
-          consecutiveLosses = 0;
-        }
-
-        await client.query(`
-          UPDATE bot_state
-          SET daily_loss = $1,
-              consecutive_losses = $2,
-              open_trade = NULL
-          WHERE id = 1
-        `, [dailyLoss, consecutiveLosses]);
-
-        state.daily_loss = dailyLoss;
-        state.consecutive_losses = consecutiveLosses;
-        state.open_trade = null;
-
-        return {
-          status: 200,
-          body: {
-            accepted: true,
-            message: "Simulated result recorded. No real trade was placed.",
-            closedTrade,
-            ...riskStatus(state),
-            tradingPaused:
-              dailyLoss >= CONFIG.maxDailyLossUSD ||
-              consecutiveLosses >= CONFIG.maxConsecutiveLosses
+      const result = await withLockedState(
+        async (client, state) => {
+          if (!state.open_trade) {
+            throw Object.assign(
+              new Error(
+                "No simulated trade is currently open"
+              ),
+              { status: 409 }
+            );
           }
-        };
+
+          const trade = state.open_trade;
+
+          if (
+            profitLossUSD <
+            -(Number(trade.plannedRiskUSD) + 0.01)
+          ) {
+            throw Object.assign(
+              new Error(
+                "Loss exceeds planned simulated risk"
+              ),
+              { status: 400 }
+            );
+          }
+
+          const lossToAdd = Math.max(0, -profitLossUSD);
+          const newDailyLoss =
+            Number(state.daily_loss) + lossToAdd;
+
+          let consecutiveLosses =
+            Number(state.consecutive_losses);
+
+          if (profitLossUSD < 0) {
+            consecutiveLosses += 1;
+          } else if (profitLossUSD > 0) {
+            consecutiveLosses = 0;
+          }
+
+          const closedTrade = {
+            ...trade,
+            status: "CLOSED",
+            profitLossUSD,
+            closedAt: new Date().toISOString()
+          };
+
+          await client.query(`
+            UPDATE bot_state
+            SET daily_loss = $1,
+                consecutive_losses = $2,
+                open_trade = NULL
+            WHERE id = 1
+          `, [newDailyLoss, consecutiveLosses]);
+
+          return {
+            closedTrade,
+            dailyRealizedLossUSD: newDailyLoss,
+            consecutiveLosses,
+            paused:
+              newDailyLoss >= RISK.maxDailyLossUSD ||
+              consecutiveLosses >=
+                RISK.maxConsecutiveLosses
+          };
+        }
+      );
+
+      res.json({
+        message: "Simulated trade closed",
+        ...result,
+        tradeExecution: TRADE_EXECUTION
       });
-
-      res.status(result.status || 200).json(result.body || result);
-    } catch (error) {
-      console.error("Simulator close error:", error.message);
-
-      res.status(500).json({
-        accepted: false,
-        error: "Could not close simulated trade",
-        tradeExecution: false
+    } catch (err) {
+      res.status(err.status || 400).json({
+        error: err.message,
+        tradeExecution: TRADE_EXECUTION
       });
     }
   }
 );
 
-// =====================================
-// START SERVER AFTER DATABASE INIT
-// =====================================
+// =====================================================
+// START AFTER DATABASE INITIALIZATION
+// =====================================================
+async function start() {
+  try {
+    await initDB();
 
-initDB()
-  .then(() => {
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log("Gold Momentum Backend running on port " + PORT);
+    const server = app.listen(PORT, "0.0.0.0", () => {
+      console.log(
+        `Gold Momentum Backend running on port ${PORT}`
+      );
       console.log("Trade execution: DISABLED");
+      console.log(
+        "Strategy: M5 + H1 + EMA 9/21 + estimated session POC"
+      );
     });
-  })
-  .catch(error => {
-    console.error("Database initialization failed:", error.message);
-    process.exit(1);
-  });
+
+    server.on("error", (err) => {
+      console.error("HTTP server error:", err.message);
+      process.exitCode = 1;
+    });
+  } catch (err) {
+    console.error(
+      "Database initialization failed:",
+      err.message
+    );
+    process.exitCode = 1;
+  }
+}
+
+start();
