@@ -15,12 +15,9 @@ const TWELVE_DATA_API_KEY = process.env.TWELVE_DATA_API_KEY;
 const DATABASE_URL = process.env.DATABASE_URL;
 const SIMULATOR_API_KEY = process.env.SIMULATOR_API_KEY;
 
-// =====================================================
-// SAFETY: REAL BROKER EXECUTION IS DISABLED
-// =====================================================
+// SAFETY: Real broker execution is permanently disabled.
 const TRADE_EXECUTION = false;
 
-// Strategy configuration
 const STRATEGY = {
   symbol: "XAU/USD",
   entryInterval: "5min",
@@ -39,7 +36,6 @@ const STRATEGY = {
   m5History: 500
 };
 
-// Risk configuration
 const RISK = {
   riskPercent: 1,
   maxDailyLossUSD: 80,
@@ -65,6 +61,7 @@ if (!SIMULATOR_API_KEY) {
 // =====================================================
 // SUPABASE POSTGRESQL
 // =====================================================
+
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: { rejectUnauthorized: false },
@@ -124,14 +121,13 @@ async function getState(client = pool) {
   }
 
   let state = result.rows[0];
-  const today = kenyaDate();
 
-  if (String(state.day).slice(0, 10) !== today) {
+  if (String(state.day).slice(0, 10) !== kenyaDate()) {
     await client.query(`
       UPDATE bot_state
       SET day = $1, daily_loss = 0, consecutive_losses = 0
       WHERE id = 1
-    `, [today]);
+    `, [kenyaDate()]);
 
     const refreshed = await client.query(
       "SELECT * FROM bot_state WHERE id = 1"
@@ -169,6 +165,7 @@ async function withLockedState(callback) {
 // SIMULATOR AUTHENTICATION
 // Header: x-simulator-key
 // =====================================================
+
 function requireSimulatorKey(req, res, next) {
   const supplied = req.get("x-simulator-key");
 
@@ -188,18 +185,15 @@ function requireSimulatorKey(req, res, next) {
 
 // =====================================================
 // TIME HELPERS
-// Twelve Data requests explicitly use UTC.
 // =====================================================
+
 function candleTimestamp(candle) {
   if (typeof candle.datetime !== "string") {
     return NaN;
   }
 
   const value = candle.datetime.trim();
-
-  // Preserve an explicit UTC marker or numeric timezone offset.
   const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value);
-
   const normalized = value.includes("T")
     ? value
     : value.replace(" ", "T");
@@ -238,8 +232,74 @@ function completedCandles(candles, intervalMinutes) {
 }
 
 // =====================================================
+// VOLUME DIAGNOSTICS
+// =====================================================
+
+// Classify the provider value before normalization.
+// Missing volume is never converted into fabricated volume.
+
+function getVolumeStatus(value) {
+  if (value === undefined || value === null) {
+    return "missing";
+  }
+
+  if (typeof value === "string" && value.trim() === "") {
+    return "missing";
+  }
+
+  const number = Number(value);
+
+  if (!Number.isFinite(number) || number < 0) {
+    return "invalid";
+  }
+
+  if (number === 0) {
+    return "zero";
+  }
+
+  return "positive";
+}
+
+function summarizeVolume(candles) {
+  const counts = {
+    totalCandles: candles.length,
+    positiveVolume: 0,
+    nullOrMissingVolume: 0,
+    zeroVolume: 0,
+    invalidVolume: 0
+  };
+
+  for (const candle of candles) {
+    switch (candle.volumeStatus) {
+      case "positive":
+        counts.positiveVolume++;
+        break;
+      case "missing":
+        counts.nullOrMissingVolume++;
+        break;
+      case "zero":
+        counts.zeroVolume++;
+        break;
+      default:
+        counts.invalidVolume++;
+        break;
+    }
+  }
+
+  return {
+    ...counts,
+    volumeUsableForPOC:
+      counts.totalCandles > 0 &&
+      counts.positiveVolume === counts.totalCandles,
+    note:
+      "Positive provider values are not independently verified as actual traded volume."
+  };
+}
+
+// =====================================================
 // TWELVE DATA
 // =====================================================
+
 async function fetchCandles(interval, outputsize = 100) {
   const url = new URL(
     "https://api.twelvedata.com/time_series"
@@ -274,12 +334,7 @@ async function fetchCandles(interval, outputsize = 100) {
   }
 
   const candles = data.values.map((c) => {
-    const volumePresent =
-      c.volume !== undefined &&
-      c.volume !== null &&
-      String(c.volume).trim() !== "";
-
-    const volume = volumePresent ? Number(c.volume) : null;
+    const volumeStatus = getVolumeStatus(c.volume);
 
     return {
       datetime: c.datetime,
@@ -288,9 +343,10 @@ async function fetchCandles(interval, outputsize = 100) {
       low: Number(c.low),
       close: Number(c.close),
       volume:
-        volumePresent && Number.isFinite(volume) && volume >= 0
-          ? volume
-          : null
+        volumeStatus === "positive"
+          ? Number(c.volume)
+          : null,
+      volumeStatus
     };
   }).filter((c) =>
     typeof c.datetime === "string" &&
@@ -316,15 +372,23 @@ async function fetchCandles(interval, outputsize = 100) {
 // =====================================================
 // SESSION POC
 //
-// Estimated candle-volume profile, NOT true tick-level
-// volume-at-price. Entire candle volume is assigned to
-// its HLC3 typical price and a $0.50 price bin.
+// This is an estimated candle-volume profile, NOT a true
+// tick-level volume-at-price profile. We assign each
+// candle's entire volume to its HLC3 price bin.
 // =====================================================
+
 function calculateSessionPOC(sessionCandles) {
   const sessionStart = getKenyaSessionStart();
   const binSize = STRATEGY.pocBinSize;
 
-  const unavailable = (reason) => ({
+  const candles = sessionCandles.filter((c) => {
+    const time = candleTimestamp(c);
+    return Number.isFinite(time) && time >= sessionStart;
+  });
+
+  const volumeDiagnostics = summarizeVolume(candles);
+
+  const unavailable = (reason, profileCount = 0) => ({
     available: false,
     method: "estimated_candle_volume_at_price",
     volumeType: "unverified",
@@ -333,14 +397,10 @@ function calculateSessionPOC(sessionCandles) {
     priceBinSize: binSize,
     poc: null,
     candlesUsed: 0,
+    sessionCandlesAvailable: candles.length,
+    profileCandlesEligible: profileCount,
+    volumeDiagnostics,
     reason
-  });
-
-  const candles = sessionCandles.filter((c) => {
-    const time = candleTimestamp(c);
-
-    return Number.isFinite(time) &&
-      time >= sessionStart;
   });
 
   if (candles.length < 12) {
@@ -360,18 +420,26 @@ function calculateSessionPOC(sessionCandles) {
     );
   }
 
-  // The newest completed candle is reserved for testing
-  // the reaction to POC; it is not included in the profile.
+  // Exclude the latest completed candle from the profile.
   const profileCandles = candles.slice(0, -1);
+
+  const profileVolumeDiagnostics =
+    summarizeVolume(profileCandles);
 
   if (
     profileCandles.some((c) =>
-      !Number.isFinite(c.volume) || c.volume <= 0
+      c.volumeStatus !== "positive" ||
+      !Number.isFinite(c.volume) ||
+      c.volume <= 0
     )
   ) {
-    return unavailable(
-      "Volume is missing, zero or invalid in one or more candles"
-    );
+    return {
+      ...unavailable(
+        "Volume is missing, zero or invalid in one or more profile candles",
+        profileCandles.length
+      ),
+      profileVolumeDiagnostics
+    };
   }
 
   const bins = new Map();
@@ -383,14 +451,14 @@ function calculateSessionPOC(sessionCandles) {
     const bin =
       Math.round(typicalPrice / binSize) * binSize;
 
-    bins.set(
-      bin,
-      (bins.get(bin) || 0) + candle.volume
-    );
+    bins.set(bin, (bins.get(bin) || 0) + candle.volume);
   }
 
   if (!bins.size) {
-    return unavailable("No valid price-volume bins were produced");
+    return unavailable(
+      "No valid price-volume bins were produced",
+      profileCandles.length
+    );
   }
 
   let poc = null;
@@ -413,8 +481,10 @@ function calculateSessionPOC(sessionCandles) {
     poc: Number(poc.toFixed(2)),
     estimatedVolumeAtPOC: highestVolume,
     candlesUsed: profileCandles.length,
+    sessionCandlesAvailable: candles.length,
+    profileVolumeDiagnostics,
     reason:
-      "Approximation: each candle's volume is assigned to HLC3; not a true traded-volume profile"
+      "Approximation only: candle volume assigned to HLC3; not a true traded-volume profile."
   };
 }
 
@@ -444,6 +514,7 @@ function getPOCConfirmation(sessionCandles, pocResult) {
 // =====================================================
 // INDICATORS
 // =====================================================
+
 function emaSeries(values, period) {
   if (values.length < period) return [];
 
@@ -467,7 +538,6 @@ function lastValid(series) {
   for (let i = series.length - 1; i >= 0; i--) {
     if (Number.isFinite(series[i])) return series[i];
   }
-
   return null;
 }
 
@@ -502,18 +572,12 @@ function findRecentSwings(candles, lookback = 2) {
       j++
     ) {
       if (j === i) continue;
-
       if (candles[j].high >= candles[i].high) isHigh = false;
       if (candles[j].low <= candles[i].low) isLow = false;
     }
 
-    if (isHigh) {
-      highs.push({ index: i, price: candles[i].high });
-    }
-
-    if (isLow) {
-      lows.push({ index: i, price: candles[i].low });
-    }
+    if (isHigh) highs.push({ index: i, price: candles[i].high });
+    if (isLow) lows.push({ index: i, price: candles[i].low });
   }
 
   return { highs, lows };
@@ -525,11 +589,8 @@ function detectStructure(candles) {
   const prior = recent.slice(0, -1);
   const swings = findRecentSwings(prior, 2);
 
-  const lastSwingHigh = swings.highs.at(-1);
-  const lastSwingLow = swings.lows.at(-1);
-
-  const previousHigh = lastSwingHigh?.price;
-  const previousLow = lastSwingLow?.price;
+  const previousHigh = swings.highs.at(-1)?.price;
+  const previousLow = swings.lows.at(-1)?.price;
 
   const bullishBOS =
     previousHigh != null && last.close > previousHigh;
@@ -540,14 +601,10 @@ function detectStructure(candles) {
   const trendCloses = prior.slice(-5).map((c) => c.close);
 
   const wasFalling = trendCloses.length >= 4 &&
-    trendCloses.every(
-      (v, i, a) => i === 0 || v <= a[i - 1]
-    );
+    trendCloses.every((v, i, a) => i === 0 || v <= a[i - 1]);
 
   const wasRising = trendCloses.length >= 4 &&
-    trendCloses.every(
-      (v, i, a) => i === 0 || v >= a[i - 1]
-    );
+    trendCloses.every((v, i, a) => i === 0 || v >= a[i - 1]);
 
   return {
     bullishBOS,
@@ -563,10 +620,7 @@ function detectFVG(candles) {
   let bullishFVG = false;
   let bearishFVG = false;
 
-  const start = Math.max(
-    2,
-    candles.length - STRATEGY.patternLookback
-  );
+  const start = Math.max(2, candles.length - STRATEGY.patternLookback);
 
   for (let i = start; i < candles.length; i++) {
     const first = candles[i - 2];
@@ -586,10 +640,7 @@ function detectOrderBlock(candles, structure) {
   let bearishZone = null;
 
   const end = candles.length - 1;
-  const start = Math.max(
-    0,
-    end - STRATEGY.patternLookback
-  );
+  const start = Math.max(0, end - STRATEGY.patternLookback);
 
   for (let i = end - 1; i >= start; i--) {
     const candle = candles[i];
@@ -600,10 +651,7 @@ function detectOrderBlock(candles, structure) {
       candle.close < candle.open
     ) {
       bullishOrderBlock = true;
-      bullishZone = {
-        low: candle.low,
-        high: candle.high
-      };
+      bullishZone = { low: candle.low, high: candle.high };
     }
 
     if (
@@ -612,10 +660,7 @@ function detectOrderBlock(candles, structure) {
       candle.close > candle.open
     ) {
       bearishOrderBlock = true;
-      bearishZone = {
-        low: candle.low,
-        high: candle.high
-      };
+      bearishZone = { low: candle.low, high: candle.high };
     }
 
     if (bullishOrderBlock && bearishOrderBlock) break;
@@ -635,26 +680,15 @@ function detectLiquiditySweep(candles) {
   const last = recent[recent.length - 1];
 
   if (!last || prior.length < 3) {
-    return {
-      bullishSweep: false,
-      bearishSweep: false
-    };
+    return { bullishSweep: false, bearishSweep: false };
   }
 
-  const priorHigh = Math.max(
-    ...prior.map((c) => c.high)
-  );
-
-  const priorLow = Math.min(
-    ...prior.map((c) => c.low)
-  );
+  const priorHigh = Math.max(...prior.map((c) => c.high));
+  const priorLow = Math.min(...prior.map((c) => c.low));
 
   return {
-    bullishSweep:
-      last.low < priorLow && last.close > priorLow,
-
-    bearishSweep:
-      last.high > priorHigh && last.close < priorHigh
+    bullishSweep: last.low < priorLow && last.close > priorLow,
+    bearishSweep: last.high > priorHigh && last.close < priorHigh
   };
 }
 
@@ -697,12 +731,10 @@ function buildMarketStructure(candles, pocConfirmation = {}) {
 // =====================================================
 // SIGNAL ENGINE: M5 + H1 + MINIMUM 3 CONFIRMATIONS
 // =====================================================
+
 async function calculateSignal() {
   const [rawM5, rawH1] = await Promise.all([
-    fetchCandles(
-      STRATEGY.entryInterval,
-      STRATEGY.m5History
-    ),
+    fetchCandles(STRATEGY.entryInterval, STRATEGY.m5History),
     fetchCandles(STRATEGY.trendInterval, 100)
   ]);
 
@@ -710,9 +742,7 @@ async function calculateSignal() {
   const h1 = completedCandles(rawH1, 60);
 
   if (m5.length < 30 || h1.length < 30) {
-    throw new Error(
-      "Not enough completed M5/H1 candles"
-    );
+    throw new Error("Not enough completed M5/H1 candles");
   }
 
   const m5EMA = getEMAs(m5);
@@ -731,29 +761,17 @@ async function calculateSignal() {
 
   const sessionCandles = m5.filter((c) => {
     const timestamp = candleTimestamp(c);
-
-    return Number.isFinite(timestamp) &&
-      timestamp >= sessionStart;
+    return Number.isFinite(timestamp) && timestamp >= sessionStart;
   });
 
   const sessionPOC = calculateSessionPOC(sessionCandles);
-
-  const pocConfirmation = getPOCConfirmation(
-    sessionCandles,
-    sessionPOC
-  );
-
-  const market = buildMarketStructure(
-    m5,
-    pocConfirmation
-  );
-
+  const pocConfirmation = getPOCConfirmation(sessionCandles, sessionPOC);
+  const market = buildMarketStructure(m5, pocConfirmation);
   const last = m5[m5.length - 1];
 
   const h1Trend =
     h1EMA.fast > h1EMA.slow ? "BULLISH" :
-    h1EMA.fast < h1EMA.slow ? "BEARISH" :
-    "NEUTRAL";
+    h1EMA.fast < h1EMA.slow ? "BEARISH" : "NEUTRAL";
 
   const emaBullish = m5EMA.fast > m5EMA.slow;
   const emaBearish = m5EMA.fast < m5EMA.slow;
@@ -773,12 +791,10 @@ async function calculateSignal() {
 
   if (bullishAllowed && !bearishAllowed) {
     signal = "BUY";
-    reason =
-      "Bullish confirmations, H1 trend and EMA filter aligned";
+    reason = "Bullish confirmations, H1 trend and EMA filter aligned";
   } else if (bearishAllowed && !bullishAllowed) {
     signal = "SELL";
-    reason =
-      "Bearish confirmations, H1 trend and EMA filter aligned";
+    reason = "Bearish confirmations, H1 trend and EMA filter aligned";
   } else if (
     market.bullishCount >= STRATEGY.minConfirmations &&
     market.bearishCount >= STRATEGY.minConfirmations
@@ -787,10 +803,8 @@ async function calculateSignal() {
   } else if (h1Trend === "NEUTRAL") {
     reason = "H1 trend is neutral";
   } else if (
-    (market.bullishCount >= STRATEGY.minConfirmations &&
-      !emaBullish) ||
-    (market.bearishCount >= STRATEGY.minConfirmations &&
-      !emaBearish)
+    (market.bullishCount >= STRATEGY.minConfirmations && !emaBullish) ||
+    (market.bearishCount >= STRATEGY.minConfirmations && !emaBearish)
   ) {
     reason = "EMA 9/21 filter does not agree";
   } else {
@@ -800,8 +814,7 @@ async function calculateSignal() {
   return {
     symbol: STRATEGY.symbol,
     timeframe: STRATEGY.entryTimeframe,
-    strategy:
-      "Market structure + session POC + H1 trend + EMA 9/21",
+    strategy: "Market structure + session POC + H1 trend + EMA 9/21",
     signal,
     lastCompletedCandle: last.datetime,
     lastClose: last.close,
@@ -821,6 +834,11 @@ async function calculateSignal() {
       bullish: market.bullish,
       bearish: market.bearish
     },
+    volumeDiagnostics: {
+      allFetchedM5: summarizeVolume(rawM5),
+      completedM5: summarizeVolume(m5),
+      currentSession: summarizeVolume(sessionCandles)
+    },
     sessionPOC,
     pocConfirmation,
     structureLevels: {
@@ -837,13 +855,14 @@ async function calculateSignal() {
     tradeExecution: TRADE_EXECUTION,
     message: reason,
     note:
-      "Research signal only. POC is a candle-volume approximation, not a validated trading edge."
+      "Research signal only. Session POC is an estimated candle-volume approximation, not a validated trading edge. Missing volume is never fabricated."
   };
 }
 
 // =====================================================
 // RISK CALCULATOR
 // =====================================================
+
 function calculateRisk({
   balance,
   entry,
@@ -851,22 +870,14 @@ function calculateRisk({
   contractSize = RISK.contractSize,
   lotStep = RISK.lotStep
 }) {
-  const values = [
-    balance,
-    entry,
-    stopLoss,
-    contractSize,
-    lotStep
-  ];
+  const values = [balance, entry, stopLoss, contractSize, lotStep];
 
-  if (
-    !values.every((v) =>
-      v !== undefined &&
-      v !== null &&
-      String(v).trim() !== "" &&
-      Number.isFinite(Number(v))
-    )
-  ) {
+  if (!values.every((v) =>
+    v !== undefined &&
+    v !== null &&
+    String(v).trim() !== "" &&
+    Number.isFinite(Number(v))
+  )) {
     throw new Error("All risk inputs must be valid numbers");
   }
 
@@ -877,31 +888,20 @@ function calculateRisk({
   lotStep = Number(lotStep);
 
   if (
-    balance <= 0 ||
-    entry <= 0 ||
-    stopLoss <= 0 ||
-    contractSize <= 0 ||
-    lotStep <= 0 ||
-    entry === stopLoss
+    balance <= 0 || entry <= 0 || stopLoss <= 0 ||
+    contractSize <= 0 || lotStep <= 0 || entry === stopLoss
   ) {
-    throw new Error(
-      "Invalid balance, prices, contract size, or lot step"
-    );
+    throw new Error("Invalid balance, prices, contract size, or lot step");
   }
 
-  const riskBudgetUSD =
-    balance * RISK.riskPercent / 100;
-
+  const riskBudgetUSD = balance * RISK.riskPercent / 100;
   const stopDistance = Math.abs(entry - stopLoss);
 
   const rawLots =
     (riskBudgetUSD * RISK.safetyFactor) /
     (stopDistance * contractSize);
 
-  const lots = Math.floor(
-    (rawLots + 1e-10) / lotStep
-  ) * lotStep;
-
+  const lots = Math.floor((rawLots + 1e-10) / lotStep) * lotStep;
   const roundedLots = Number(lots.toFixed(4));
 
   return {
@@ -915,21 +915,20 @@ function calculateRisk({
     stopDistance,
     contractSize,
     lots: roundedLots,
-    estimatedRiskUSD:
-      roundedLots * stopDistance * contractSize,
+    estimatedRiskUSD: roundedLots * stopDistance * contractSize,
     riskReward: STRATEGY.riskReward,
     takeProfit: entry > stopLoss
       ? entry + stopDistance * STRATEGY.riskReward
       : entry - stopDistance * STRATEGY.riskReward,
     tradeExecution: TRADE_EXECUTION,
-    note:
-      "Verify actual contract size, tick value and lot rules with your broker."
+    note: "Verify actual contract size, tick value and lot rules with your broker."
   };
 }
 
 // =====================================================
 // PUBLIC ENDPOINTS
 // =====================================================
+
 app.get("/", (req, res) => {
   res.json({
     status: "online",
@@ -965,11 +964,17 @@ app.get("/api/candles", async (req, res) => {
       STRATEGY.m5History
     );
 
+    const completed = completedCandles(candles, 5);
+
     res.json({
       symbol: STRATEGY.symbol,
       interval: STRATEGY.entryTimeframe,
       volumeNote:
-        "Provider volume is passed through without assuming it is actual traded volume.",
+        "Provider volume is passed through when positive. Its meaning is not independently verified as actual traded volume.",
+      volumeDiagnostics: {
+        allFetched: summarizeVolume(candles),
+        completedCandles: summarizeVolume(completed)
+      },
       candles,
       tradeExecution: TRADE_EXECUTION
     });
@@ -1004,8 +1009,7 @@ app.get("/api/risk", (req, res) => {
       balance: req.query.balance,
       entry: req.query.entry,
       stopLoss: req.query.stopLoss,
-      contractSize:
-        req.query.contractSize || RISK.contractSize,
+      contractSize: req.query.contractSize || RISK.contractSize,
       lotStep: req.query.lotStep || RISK.lotStep
     });
 
@@ -1021,6 +1025,7 @@ app.get("/api/risk", (req, res) => {
 // =====================================================
 // SIMULATOR STATUS
 // =====================================================
+
 app.get(
   "/api/simulator/status",
   requireSimulatorKey,
@@ -1042,8 +1047,7 @@ app.get(
         openTrade: state.open_trade,
         paused:
           dailyLoss >= RISK.maxDailyLossUSD ||
-          state.consecutive_losses >=
-            RISK.maxConsecutiveLosses,
+          state.consecutive_losses >= RISK.maxConsecutiveLosses,
         note: "Simulation only. No broker orders are sent."
       });
     } catch (err) {
@@ -1061,83 +1065,73 @@ app.get(
 // OPEN SIMULATED TRADE
 // POST /api/simulator/open
 // =====================================================
+
 app.post(
   "/api/simulator/open",
   requireSimulatorKey,
   async (req, res) => {
     try {
-      const result = await withLockedState(
-        async (client, state) => {
-          const dailyLoss = Number(state.daily_loss);
+      const result = await withLockedState(async (client, state) => {
+        const dailyLoss = Number(state.daily_loss);
 
-          if (dailyLoss >= RISK.maxDailyLossUSD) {
-            throw Object.assign(
-              new Error(
-                "Maximum daily loss reached; simulator paused"
-              ),
-              { status: 403 }
-            );
-          }
-
-          if (
-            state.consecutive_losses >=
-            RISK.maxConsecutiveLosses
-          ) {
-            throw Object.assign(
-              new Error("Paused after three consecutive losses"),
-              { status: 403 }
-            );
-          }
-
-          if (state.open_trade) {
-            throw Object.assign(
-              new Error("A simulated trade is already open"),
-              { status: 409 }
-            );
-          }
-
-          const risk = calculateRisk(req.body);
-
-          if (risk.lots < RISK.minLot) {
-            throw Object.assign(
-              new Error(
-                "Calculated lot size is below broker minimum"
-              ),
-              { status: 400 }
-            );
-          }
-
-          const tradeId = Number(state.next_trade_id);
-
-          const openTrade = {
-            id: tradeId,
-            symbol: "XAUUSD",
-            direction:
-              Number(req.body.entry) >
-              Number(req.body.stopLoss)
-                ? "BUY"
-                : "SELL",
-            balanceUSD: Number(req.body.balance),
-            entry: Number(req.body.entry),
-            stopLoss: Number(req.body.stopLoss),
-            takeProfit: risk.takeProfit,
-            lots: risk.lots,
-            plannedRiskUSD: risk.estimatedRiskUSD,
-            openedAt: new Date().toISOString(),
-            status: "OPEN",
-            tradeExecution: TRADE_EXECUTION
-          };
-
-          await client.query(`
-            UPDATE bot_state
-            SET open_trade = $1::jsonb,
-                next_trade_id = next_trade_id + 1
-            WHERE id = 1
-          `, [JSON.stringify(openTrade)]);
-
-          return { trade: openTrade, risk };
+        if (dailyLoss >= RISK.maxDailyLossUSD) {
+          throw Object.assign(
+            new Error("Maximum daily loss reached; simulator paused"),
+            { status: 403 }
+          );
         }
-      );
+
+        if (state.consecutive_losses >= RISK.maxConsecutiveLosses) {
+          throw Object.assign(
+            new Error("Paused after three consecutive losses"),
+            { status: 403 }
+          );
+        }
+
+        if (state.open_trade) {
+          throw Object.assign(
+            new Error("A simulated trade is already open"),
+            { status: 409 }
+          );
+        }
+
+        const risk = calculateRisk(req.body);
+
+        if (risk.lots < RISK.minLot) {
+          throw Object.assign(
+            new Error("Calculated lot size is below broker minimum"),
+            { status: 400 }
+          );
+        }
+
+        const entry = Number(req.body.entry);
+        const stopLoss = Number(req.body.stopLoss);
+        const tradeId = Number(state.next_trade_id);
+
+        const openTrade = {
+          id: tradeId,
+          symbol: "XAUUSD",
+          direction: entry > stopLoss ? "BUY" : "SELL",
+          balanceUSD: Number(req.body.balance),
+          entry,
+          stopLoss,
+          takeProfit: risk.takeProfit,
+          lots: risk.lots,
+          plannedRiskUSD: risk.estimatedRiskUSD,
+          openedAt: new Date().toISOString(),
+          status: "OPEN",
+          tradeExecution: TRADE_EXECUTION
+        };
+
+        await client.query(`
+          UPDATE bot_state
+          SET open_trade = $1::jsonb,
+              next_trade_id = next_trade_id + 1
+          WHERE id = 1
+        `, [JSON.stringify(openTrade)]);
+
+        return { trade: openTrade, risk };
+      });
 
       res.status(201).json({
         message: "Simulated trade opened",
@@ -1157,6 +1151,7 @@ app.post(
 // CLOSE SIMULATED TRADE
 // POST /api/simulator/close
 // =====================================================
+
 app.post(
   "/api/simulator/close",
   requireSimulatorKey,
@@ -1176,70 +1171,61 @@ app.post(
         });
       }
 
-      const result = await withLockedState(
-        async (client, state) => {
-          if (!state.open_trade) {
-            throw Object.assign(
-              new Error(
-                "No simulated trade is currently open"
-              ),
-              { status: 409 }
-            );
-          }
-
-          const trade = state.open_trade;
-
-          if (
-            profitLossUSD <
-            -(Number(trade.plannedRiskUSD) + 0.01)
-          ) {
-            throw Object.assign(
-              new Error(
-                "Loss exceeds planned simulated risk"
-              ),
-              { status: 400 }
-            );
-          }
-
-          const lossToAdd = Math.max(0, -profitLossUSD);
-          const newDailyLoss =
-            Number(state.daily_loss) + lossToAdd;
-
-          let consecutiveLosses =
-            Number(state.consecutive_losses);
-
-          if (profitLossUSD < 0) {
-            consecutiveLosses += 1;
-          } else if (profitLossUSD > 0) {
-            consecutiveLosses = 0;
-          }
-
-          const closedTrade = {
-            ...trade,
-            status: "CLOSED",
-            profitLossUSD,
-            closedAt: new Date().toISOString()
-          };
-
-          await client.query(`
-            UPDATE bot_state
-            SET daily_loss = $1,
-                consecutive_losses = $2,
-                open_trade = NULL
-            WHERE id = 1
-          `, [newDailyLoss, consecutiveLosses]);
-
-          return {
-            closedTrade,
-            dailyRealizedLossUSD: newDailyLoss,
-            consecutiveLosses,
-            paused:
-              newDailyLoss >= RISK.maxDailyLossUSD ||
-              consecutiveLosses >=
-                RISK.maxConsecutiveLosses
-          };
+      const result = await withLockedState(async (client, state) => {
+        if (!state.open_trade) {
+          throw Object.assign(
+            new Error("No simulated trade is currently open"),
+            { status: 409 }
+          );
         }
-      );
+
+        const trade = state.open_trade;
+
+        if (
+          profitLossUSD <
+          -(Number(trade.plannedRiskUSD) + 0.01)
+        ) {
+          throw Object.assign(
+            new Error("Loss exceeds planned simulated risk"),
+            { status: 400 }
+          );
+        }
+
+        const lossToAdd = Math.max(0, -profitLossUSD);
+        const newDailyLoss = Number(state.daily_loss) + lossToAdd;
+
+        let consecutiveLosses = Number(state.consecutive_losses);
+
+        if (profitLossUSD < 0) {
+          consecutiveLosses += 1;
+        } else if (profitLossUSD > 0) {
+          consecutiveLosses = 0;
+        }
+
+        const closedTrade = {
+          ...trade,
+          status: "CLOSED",
+          profitLossUSD,
+          closedAt: new Date().toISOString()
+        };
+
+        await client.query(`
+          UPDATE bot_state
+          SET daily_loss = $1,
+              consecutive_losses = $2,
+              open_trade = NULL
+          WHERE id = 1
+        `, [newDailyLoss, consecutiveLosses]);
+
+        return {
+          closedTrade,
+          dailyRealizedLossUSD: newDailyLoss,
+          consecutiveLosses,
+          paused:
+            newDailyLoss >= RISK.maxDailyLossUSD ||
+            consecutiveLosses >= RISK.maxConsecutiveLosses
+        };
+      });
 
       res.json({
         message: "Simulated trade closed",
@@ -1258,18 +1244,18 @@ app.post(
 // =====================================================
 // START AFTER DATABASE INITIALIZATION
 // =====================================================
+
 async function start() {
   try {
     await initDB();
 
     const server = app.listen(PORT, "0.0.0.0", () => {
-      console.log(
-        `Gold Momentum Backend running on port ${PORT}`
-      );
+      console.log(`Gold Momentum Backend running on port ${PORT}`);
       console.log("Trade execution: DISABLED");
       console.log(
         "Strategy: M5 + H1 + EMA 9/21 + estimated session POC"
       );
+      console.log("Volume diagnostics: ENABLED");
     });
 
     server.on("error", (err) => {
@@ -1277,10 +1263,7 @@ async function start() {
       process.exitCode = 1;
     });
   } catch (err) {
-    console.error(
-      "Database initialization failed:",
-      err.message
-    );
+    console.error("Database initialization failed:", err.message);
     process.exitCode = 1;
   }
 }
