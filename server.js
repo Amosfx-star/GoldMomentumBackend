@@ -235,22 +235,38 @@ function completedCandles(candles, intervalMinutes) {
 // VOLUME DIAGNOSTICS
 // =====================================================
 
-// Classify the provider value before normalization.
-// Missing volume is never converted into fabricated volume.
+// Preserve the distinction between null, missing, zero,
+// negative, empty and non-numeric provider values.
+// No missing volume is ever fabricated.
 
-function getVolumeStatus(value) {
-  if (value === undefined || value === null) {
+function getVolumeStatus(value, fieldExists = true) {
+  if (!fieldExists || value === undefined) {
     return "missing";
   }
 
+  if (value === null) {
+    return "null";
+  }
+
   if (typeof value === "string" && value.trim() === "") {
-    return "missing";
+    return "empty";
+  }
+
+  if (
+    typeof value !== "number" &&
+    typeof value !== "string"
+  ) {
+    return "invalid";
   }
 
   const number = Number(value);
 
-  if (!Number.isFinite(number) || number < 0) {
+  if (!Number.isFinite(number)) {
     return "invalid";
+  }
+
+  if (number < 0) {
+    return "negative";
   }
 
   if (number === 0) {
@@ -264,8 +280,11 @@ function summarizeVolume(candles) {
   const counts = {
     totalCandles: candles.length,
     positiveVolume: 0,
-    nullOrMissingVolume: 0,
+    nullVolume: 0,
+    missingVolume: 0,
+    emptyVolume: 0,
     zeroVolume: 0,
+    negativeVolume: 0,
     invalidVolume: 0
   };
 
@@ -274,11 +293,20 @@ function summarizeVolume(candles) {
       case "positive":
         counts.positiveVolume++;
         break;
+      case "null":
+        counts.nullVolume++;
+        break;
       case "missing":
-        counts.nullOrMissingVolume++;
+        counts.missingVolume++;
+        break;
+      case "empty":
+        counts.emptyVolume++;
         break;
       case "zero":
         counts.zeroVolume++;
+        break;
+      case "negative":
+        counts.negativeVolume++;
         break;
       default:
         counts.invalidVolume++;
@@ -286,13 +314,53 @@ function summarizeVolume(candles) {
     }
   }
 
+  counts.nullOrMissingVolume =
+    counts.nullVolume + counts.missingVolume;
+
+  counts.volumeUnusable =
+    counts.totalCandles - counts.positiveVolume;
+
+  counts.volumeUsableForPOC =
+    counts.totalCandles > 0 &&
+    counts.positiveVolume === counts.totalCandles;
+
+  counts.note =
+    "Positive provider values are not independently verified as actual traded volume.";
+
+  return counts;
+}
+
+// Only allow safe, non-secret provider metadata into responses.
+function getProviderMetadata(meta) {
+  if (!meta || typeof meta !== "object") {
+    return {
+      available: false,
+      reason: "Provider did not return metadata"
+    };
+  }
+
+  const result = {};
+
+  for (const key of [
+    "symbol",
+    "interval",
+    "type",
+    "exchange",
+    "currency_base",
+    "currency_quote",
+    "name"
+  ]) {
+    if (
+      typeof meta[key] === "string" ||
+      typeof meta[key] === "number"
+    ) {
+      result[key] = meta[key];
+    }
+  }
+
   return {
-    ...counts,
-    volumeUsableForPOC:
-      counts.totalCandles > 0 &&
-      counts.positiveVolume === counts.totalCandles,
-    note:
-      "Positive provider values are not independently verified as actual traded volume."
+    available: Object.keys(result).length > 0,
+    ...result
   };
 }
 
@@ -333,8 +401,16 @@ async function fetchCandles(interval, outputsize = 100) {
     );
   }
 
+  const providerMetadata = getProviderMetadata(data.meta);
+
   const candles = data.values.map((c) => {
-    const volumeStatus = getVolumeStatus(c.volume);
+    const fieldExists =
+      Object.prototype.hasOwnProperty.call(c, "volume");
+
+    const volumeStatus = getVolumeStatus(
+      c.volume,
+      fieldExists
+    );
 
     return {
       datetime: c.datetime,
@@ -362,6 +438,13 @@ async function fetchCandles(interval, outputsize = 100) {
     (a, b) => candleTimestamp(a) - candleTimestamp(b)
   );
 
+  // Attach metadata without adding a fake candle or changing
+  // the array's normal JSON serialization.
+  Object.defineProperty(candles, "providerMetadata", {
+    value: providerMetadata,
+    enumerable: false
+  });
+
   if (candles.length < 30) {
     throw new Error("Not enough candles for indicator calculation");
   }
@@ -372,9 +455,9 @@ async function fetchCandles(interval, outputsize = 100) {
 // =====================================================
 // SESSION POC
 //
-// This is an estimated candle-volume profile, NOT a true
-// tick-level volume-at-price profile. We assign each
-// candle's entire volume to its HLC3 price bin.
+// Estimated candle-volume profile only.
+// Each candle's volume is assigned to its HLC3 price bin.
+// This is NOT a true tick-level volume-at-price profile.
 // =====================================================
 
 function calculateSessionPOC(sessionCandles) {
@@ -426,6 +509,8 @@ function calculateSessionPOC(sessionCandles) {
   const profileVolumeDiagnostics =
     summarizeVolume(profileCandles);
 
+  // Strict fail-safe: every profile candle must have valid,
+  // positive provider volume. Do not silently skip bad candles.
   if (
     profileCandles.some((c) =>
       c.volumeStatus !== "positive" ||
@@ -435,7 +520,7 @@ function calculateSessionPOC(sessionCandles) {
   ) {
     return {
       ...unavailable(
-        "Volume is missing, zero or invalid in one or more profile candles",
+        "Volume is missing, null, zero, negative or invalid in one or more profile candles",
         profileCandles.length
       ),
       profileVolumeDiagnostics
@@ -455,10 +540,13 @@ function calculateSessionPOC(sessionCandles) {
   }
 
   if (!bins.size) {
-    return unavailable(
-      "No valid price-volume bins were produced",
-      profileCandles.length
-    );
+    return {
+      ...unavailable(
+        "No valid price-volume bins were produced",
+        profileCandles.length
+      ),
+      profileVolumeDiagnostics
+    };
   }
 
   let poc = null;
@@ -765,7 +853,10 @@ async function calculateSignal() {
   });
 
   const sessionPOC = calculateSessionPOC(sessionCandles);
-  const pocConfirmation = getPOCConfirmation(sessionCandles, sessionPOC);
+  const pocConfirmation = getPOCConfirmation(
+    sessionCandles,
+    sessionPOC
+  );
   const market = buildMarketStructure(m5, pocConfirmation);
   const last = m5[m5.length - 1];
 
@@ -811,6 +902,11 @@ async function calculateSignal() {
     reason = "Fewer than 3 aligned confirmations";
   }
 
+  // POC is a possible confirmation only when valid data
+  // exists. Other confirmations remain independently usable.
+  const unavailableConfirmationTypes =
+    sessionPOC.available ? [] : ["POC"];
+
   return {
     symbol: STRATEGY.symbol,
     timeframe: STRATEGY.entryTimeframe,
@@ -828,16 +924,28 @@ async function calculateSignal() {
     higherTimeframeSlowEMA: h1EMA.slow,
     confirmations: {
       required: STRATEGY.minConfirmations,
-      availableTypes: 6,
+      possibleTypes: 6,
+      availableTypes: sessionPOC.available ? 6 : 5,
+      unavailableTypes: unavailableConfirmationTypes,
       bullishCount: market.bullishCount,
       bearishCount: market.bearishCount,
       bullish: market.bullish,
       bearish: market.bearish
     },
+    providerMetadata: {
+      m5: rawM5.providerMetadata || {
+        available: false
+      },
+      h1: rawH1.providerMetadata || {
+        available: false
+      }
+    },
     volumeDiagnostics: {
       allFetchedM5: summarizeVolume(rawM5),
       completedM5: summarizeVolume(m5),
-      currentSession: summarizeVolume(sessionCandles)
+      currentSession: summarizeVolume(sessionCandles),
+      allFetchedH1: summarizeVolume(rawH1),
+      completedH1: summarizeVolume(h1)
     },
     sessionPOC,
     pocConfirmation,
@@ -855,7 +963,7 @@ async function calculateSignal() {
     tradeExecution: TRADE_EXECUTION,
     message: reason,
     note:
-      "Research signal only. Session POC is an estimated candle-volume approximation, not a validated trading edge. Missing volume is never fabricated."
+      "Research signal only. POC is an estimated candle-volume approximation, not a validated trading edge. Missing volume is never fabricated."
   };
 }
 
@@ -969,8 +1077,11 @@ app.get("/api/candles", async (req, res) => {
     res.json({
       symbol: STRATEGY.symbol,
       interval: STRATEGY.entryTimeframe,
+      providerMetadata: candles.providerMetadata || {
+        available: false
+      },
       volumeNote:
-        "Provider volume is passed through when positive. Its meaning is not independently verified as actual traded volume.",
+        "Provider volume is passed through only when positive. Its meaning is not independently verified as actual traded volume.",
       volumeDiagnostics: {
         allFetched: summarizeVolume(candles),
         completedCandles: summarizeVolume(completed)
