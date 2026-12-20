@@ -704,21 +704,66 @@ function detectStructure(candles) {
   };
 }
 
+
 function detectFVG(candles) {
-  let bullishFVG = false;
-  let bearishFVG = false;
+  const result = {
+    bullishFVG: false,
+    bearishFVG: false,
+    bullishZone: null,
+    bearishZone: null
+  };
 
-  const start = Math.max(2, candles.length - STRATEGY.patternLookback);
-
-  for (let i = start; i < candles.length; i++) {
-    const first = candles[i - 2];
-    const third = candles[i];
-
-    if (first.high < third.low) bullishFVG = true;
-    if (first.low > third.high) bearishFVG = true;
+  if (!Array.isArray(candles) || candles.length < 3) {
+    return result;
   }
 
-  return { bullishFVG, bearishFVG };
+  // Examine only the most recent completed-candle patterns.
+  const start = Math.max(
+    2,
+    candles.length - STRATEGY.patternLookback
+  );
+
+  for (let i = candles.length - 1; i >= start; i--) {
+    const first = candles[i - 2];
+    const middle = candles[i - 1];
+    const third = candles[i];
+
+    if (!first || !middle || !third) continue;
+
+    // Bullish gap: first candle's high is below
+    // the third candle's low.
+    if (
+      !result.bullishFVG &&
+      first.high < third.low
+    ) {
+      result.bullishFVG = true;
+      result.bullishZone = {
+        low: first.high,
+        high: third.low,
+        candle: third.datetime
+      };
+    }
+
+    // Bearish gap: first candle's low is above
+    // the third candle's high.
+    if (
+      !result.bearishFVG &&
+      first.low > third.high
+    ) {
+      result.bearishFVG = true;
+      result.bearishZone = {
+        low: third.high,
+        high: first.low,
+        candle: third.datetime
+      };
+    }
+
+    if (result.bullishFVG && result.bearishFVG) {
+      break;
+    }
+  }
+
+  return result;
 }
 
 function detectOrderBlock(candles, structure) {
