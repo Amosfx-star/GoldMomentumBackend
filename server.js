@@ -1260,14 +1260,45 @@ app.post(
           );
         }
 
-        const entry = Number(req.body.entry);
-        const stopLoss = Number(req.body.stopLoss);
-        const tradeId = Number(state.next_trade_id);
+const entry = Number(req.body.entry);
+const stopLoss = Number(req.body.stopLoss);
+const direction = String(req.body.direction || "").toUpperCase();
+
+if (direction !== "BUY" && direction !== "SELL") {
+  throw Object.assign(
+    new Error("direction must be BUY or SELL"),
+    { status: 400 }
+  );
+}
+
+if (
+  !Number.isFinite(entry) ||
+  !Number.isFinite(stopLoss) ||
+  entry <= 0 ||
+  stopLoss <= 0
+) {
+  throw Object.assign(
+    new Error("Entry and stop-loss must be positive prices"),
+    { status: 400 }
+  );
+}
+
+if (
+  (direction === "BUY" && stopLoss >= entry) ||
+  (direction === "SELL" && stopLoss <= entry)
+) {
+  throw Object.assign(
+    new Error("Stop-loss is on the wrong side of the entry price"),
+    { status: 400 }
+  );
+}
+
+const tradeId = Number(state.next_trade_id);
 
         const openTrade = {
           id: tradeId,
           symbol: "XAUUSD",
-          direction: entry > stopLoss ? "BUY" : "SELL",
+          direction,
           balanceUSD: Number(req.body.balance),
           entry,
           stopLoss,
